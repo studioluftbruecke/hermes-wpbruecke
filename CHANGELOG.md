@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- **Direct link to Site 1–16 settings on `Settings → Plugins → WPBrücke`.** Added an **Open Site 1–16 settings** button in both the empty (`NoSites`) and connected-sites (`SettingsPageBody`) states of the Desktop settings page so Hermes's auto-generated Site 1–16 address, WordPress user, and application password form is one click away when the sidebar is hidden. No WordPress connector change (connector stays at `0.7.0`).
+
 ## 0.7.0
 
 Small-business site feature packs (Fluent Forms, FluentCRM signup & lists/tags, WooCommerce variable products/Germanized/store change-set kinds, FluentBooking, The Events Calendar) and legal & compliance checks with skeleton guards. Update all three halves together (Hermes plugin, Desktop half, and WordPress connector 0.7.0).

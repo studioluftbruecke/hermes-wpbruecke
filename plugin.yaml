@@ -1,5 +1,5 @@
 name: wpbruecke
-version: "0.7.0"
+version: "0.7.1"
 description: "WPBrücke · for WordPress: run one WordPress site or many from Hermes. Each WordPress site needs a dedicated user for Hermes. Its role decides what Hermes can do: read, write drafts, or publish. WPBrücke refuses a user with wider rights than the level you confirmed. Hermes proves every change in a real browser at three widths and checks SEO; a review desk in Hermes Desktop shows every draft and staged change with its proof. Works on plain WordPress with an application password; an optional connector plugin adds a read-only role, a drafter role, signed draft previews, SEO fields, site change sets, and legal skeleton guards; optional packs cover GeneratePress, Elementor, WooCommerce, FluentCRM, Fluent Forms, FluentBooking, and The Events Calendar."
 author: "Studio Luftbrücke"
 license: MIT

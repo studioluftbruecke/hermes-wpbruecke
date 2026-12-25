@@ -25,6 +25,7 @@ CASES = [
     "settings-missing/with", "settings-missing/without", "settings-older/with", "settings-older/without",
     "settings-current/with", "settings-ssh/with", "settings-fail/with", "fleet/with", "fleet/without",
     "one-site/without", "activity-closed/with", "activity-open/with",
+    "plugin-settings-empty/with", "plugin-settings-sites/with", "plugin-settings-offline/with",
 ]
 SHOTS = {"connector-button.webp", "connector-cli.webp", "card-broken-elementor.webp", "activity-closed.webp",
          "activity-open.webp"}

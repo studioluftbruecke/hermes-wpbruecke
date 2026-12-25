@@ -2332,11 +2332,15 @@ function Header({ q }) {
 }
 
 function NoSites() {
+  const href = useSettingsHref()
   return el(Problem, {
     test: 'no-sites',
     title: 'No WordPress site yet',
     text: 'Connect one on the WordPress page: a WordPress user for Hermes, its application password in the plugin settings, then one Confirm.',
-    actions: [el(Btn, { key: 'c', kind: 'primary', onClick: () => host.navigate(PATH + '?view=connect') }, 'Open Connections')]
+    actions: [
+      el(Btn, { key: 'c', kind: 'primary', onClick: () => host.navigate(PATH + '?view=connect') }, 'Open Connections'),
+      el(Btn, { key: 's', onClick: () => host.navigate(href), test: 'open-site-settings' }, 'Open Site 1–16 settings')
+    ]
   })
 }
 
@@ -2409,6 +2413,7 @@ function WpbPage() {
 // Settings ▸ Plugins ▸ WPBrücke: the same per-site settings next to Hermes' own form (which holds the keys).
 function SettingsPageBody() {
   const q = useOverview()
+  const href = useSettingsHref()
   const [site, setSite] = useState('')
   const guard = guardData(q, 'WPBrücke')
   if (guard) return el('div', { className: 'wpb-scope', style: { padding: 4 } }, guard)
@@ -2419,6 +2424,7 @@ function SettingsPageBody() {
     el('div', { className: 'wpb-stack' },
       el('div', { className: 'wpb-actions' },
         el('b', {}, 'Site'), sites.length > 1 ? el(SitePicker, { sites, value: id, onChange: setSite }) : el('span', {}, sites[0].label),
+        el(Btn, { onClick: () => host.navigate(href), test: 'open-site-settings' }, 'Open Site 1–16 settings'),
         el(Btn, { kind: 'ghost', onClick: () => host.navigate(PATH + '?view=settings&site=' + id) }, 'Open on the WordPress page')),
       el(SettingsView, { site: id, siteRow: sites.find(s => s.id === id), sites, go: r => host.navigate(routeHref(r)), compact: true })))
 }

@@ -436,7 +436,7 @@ const FLEET = [
 
 function overview(rows) {
   return {
-    ok: true, mode: rows.length > 1 ? 'many' : 'one', desk_waiting: 0, sites: rows, needs_you: [],
+    ok: true, mode: rows.length === 0 ? 'none' : rows.length > 1 ? 'many' : 'one', desk_waiting: 0, sites: rows, needs_you: [],
     strip: { sites: rows.length, keyed: rows.length, waiting: 0, updates: 0, slow: 0 }, generated_at: new Date().toISOString()
   }
 }
@@ -489,27 +489,36 @@ const SCENARIOS = {
   fleet: { hash: '/wpbruecke', rows: FLEET, connector: null },
   'one-site': { hash: '/wpbruecke', rows: [FLEET[0]], connector: null },
   'activity-closed': { hash: '/wpbruecke', rows: [siteRow('shop')], connector: null },
-  'activity-open': { hash: '/wpbruecke', rows: [siteRow('shop')], connector: null }
+  'activity-open': { hash: '/wpbruecke', rows: [siteRow('shop')], connector: null },
+  'plugin-settings-empty': { hash: '/settings', rows: [], connector: null, settingsPage: true },
+  'plugin-settings-sites': { hash: '/settings', rows: [siteRow('shop', { connector: '0.7.0' })], connector: '0.7.0', settingsPage: true },
+  'plugin-settings-offline': { hash: '/settings', rows: [], connector: null, settingsPage: true, groupsError: new Error('503: offline') }
 }
 
 export const CASES = [
   'settings-missing/with', 'settings-missing/without', 'settings-older/with', 'settings-older/without',
   'settings-current/with', 'settings-ssh/with', 'settings-fail/with', 'fleet/with', 'fleet/without', 'one-site/without',
-  'activity-closed/with', 'activity-open/with'
+  'activity-closed/with', 'activity-open/with',
+  'plugin-settings-empty/with', 'plugin-settings-sites/with', 'plugin-settings-offline/with'
 ]
 
 // ── one case: mount the page, check what a person sees ───────────────────────────────────────
 export async function runCase(plugin, scenarioName, shim, { container } = {}) {
   const sc = SCENARIOS[scenarioName]
   if (!sc) throw new Error('unknown scenario ' + scenarioName)
+  hostCalls.length = 0
   const restCalls = []
   const opened = []
   const contributions = []
+  let settingsPage = null
   const answer = path => {
     const p = path.split('?')[0]
     if (p === '/overview') return overview(sc.rows)
     if (/^\/sites\/[^/]+\/activity$/.test(p)) return ACTIVITY
-    if (p === '/groups') return groups(sc.rows)
+    if (p === '/groups') {
+      if (sc.groupsError instanceof Error) throw sc.groupsError
+      return groups(sc.rows)
+    }
     if (p.startsWith('/sites/')) {
       const row = sc.rows.find(r => r.id === decodeURIComponent(p.slice(7))) || sc.rows[0]
       return siteDetail(row, sc.connector)
@@ -530,7 +539,7 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
       return JSON.parse(JSON.stringify(answer(path)))
     },
     register: c => (contributions.push(c), () => {}),
-    registerSettingsPage: () => () => {},
+    registerSettingsPage: p => ((settingsPage = p), () => {}),
     onDispose: () => {},
     setInterval: () => () => {},
     storage: { get: (key, fallback) => fallback, set: () => {} },
@@ -538,7 +547,8 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
   }
   setHash(sc.hash)
   plugin.register(ctx)
-  const page = contributions.find(c => c.area === ROUTES_AREA)
+  const page = sc.settingsPage ? settingsPage : contributions.find(c => c.area === ROUTES_AREA)
+  if (!page) throw new Error('no registered ' + (sc.settingsPage ? 'settings page' : 'route page'))
   if (container) mountDom(page.render(), container)
   else mount(page.render())
   await settle()
@@ -633,6 +643,20 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
         rows[2].includes('Published “Hello world” · post 41, by you'), rows)
       check('still no count', text(byTest('activity-toggle')[0]).trim() === 'Activity')
     }
+  }
+  if (sc.settingsPage) {
+    if (sc.rows.length === 0) check('empty state rendered', byTest('no-sites').length === 1, body.slice(0, 200))
+    else check('populated settings page rendered', byTest('settings-page').length === 1, body.slice(0, 200))
+    const btns = byTest('open-site-settings')
+    check('open site settings button present', btns.length === 1 && text(btns[0]).trim() === 'Open Site 1–16 settings', btns.map(text))
+    if (btns.length === 1) {
+      click(btns[0])
+      await settle()
+    }
+    const navs = hostCalls.filter(c => c.name === 'navigate').map(c => c.args[0])
+    got.navigated = navs
+    const expected = sc.groupsError ? '/settings?tab=plugins&agent=wpbruecke&profile=default' : '/settings?tab=plugins&agent=wpbruecke'
+    check('navigates to Site 1–16 settings form', navs.length === 1 && navs[0] === expected, { navs, expected })
   }
   check('no window.open', windowOpens.length === 0, windowOpens)
   got.ok = Object.values(got.checks).every(v => v === true)
