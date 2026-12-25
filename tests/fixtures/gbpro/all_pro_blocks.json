@@ -1,0 +1,48 @@
+{
+  "blocks": [
+    {"block": "generateblocks-pro/accordion", "styles": {"marginBottom": "24px"}, "children": [
+      {"block": "generateblocks-pro/accordion-item", "openByDefault": true, "children": [
+        {"block": "generateblocks-pro/accordion-toggle", "tag": "button", "styles": {"display": "flex", "width": "100%"}, "children": [
+          {"block": "generateblocks/text", "tag": "span", "content": "Question 1"},
+          {"block": "generateblocks-pro/accordion-toggle-icon", "openIcon": "<svg viewBox=\"0 0 12 12\"><path d=\"M2 6h8\"/></svg>", "closeIcon": "<svg viewBox=\"0 0 12 12\"><path d=\"M6 2v8M2 6h8\"/></svg>"}
+        ]},
+        {"block": "generateblocks-pro/accordion-content", "styles": {"padding": "16px"}, "children": [
+          {"block": "generateblocks/text", "tag": "p", "content": "Answer 1"}
+        ]}
+      ]}
+    ]},
+    {"block": "generateblocks-pro/tabs", "children": [
+      {"block": "generateblocks-pro/tabs-menu", "styles": {"display": "flex", "columnGap": "8px"}, "children": [
+        {"block": "generateblocks-pro/tab-menu-item", "tabItemOpen": true, "styles": {"padding": "8px 16px"}, "children": [{"block": "generateblocks/text", "tag": "span", "content": "Tab A"}]}
+      ]},
+      {"block": "generateblocks-pro/tab-items", "children": [
+        {"block": "generateblocks-pro/tab-item", "tabItemOpen": true, "styles": {"padding": "16px"}, "children": [{"block": "generateblocks/text", "tag": "p", "content": "Tab A body"}]}
+      ]}
+    ]},
+    {"block": "generateblocks-pro/carousel", "styles": {"position": "relative"}, "children": [
+      {"block": "generateblocks-pro/carousel-items", "children": [
+        {"block": "generateblocks-pro/carousel-item", "styles": {"padding": "16px"}, "children": [{"block": "generateblocks/text", "tag": "p", "content": "Slide 1"}]}
+      ]},
+      {"block": "generateblocks-pro/carousel-control", "controlType": "next", "content": "Next", "openIcon": "<svg viewBox=\"0 0 12 12\"><path d=\"M4 2l4 4-4 4\"/></svg>"},
+      {"block": "generateblocks-pro/carousel-pagination"}
+    ]},
+    {"block": "generateblocks-pro/site-header", "styles": {"padding": "16px"}, "children": [
+      {"block": "generateblocks-pro/navigation", "subMenuType": "hover", "children": [
+        {"block": "generateblocks-pro/menu-toggle", "content": "Menu", "openIcon": "<svg viewBox=\"0 0 12 12\"><path d=\"M1 3h10\"/></svg>", "closeIcon": "<svg viewBox=\"0 0 12 12\"><path d=\"M2 2l8 8\"/></svg>"},
+        {"block": "generateblocks-pro/menu-container", "children": [
+          {"block": "generateblocks-pro/classic-menu", "children": [
+            {"block": "generateblocks-pro/classic-menu-item", "styles": {"padding": "8px"}},
+            {"block": "generateblocks-pro/classic-sub-menu", "styles": {"backgroundColor": "#ffffff"}}
+          ]}
+        ]}
+      ]}
+    ]},
+    {"block": "generateblocks-pro/form-render", "formId": 42}
+  ],
+  "form_authoring_blocks": [
+    "generateblocks-pro/form",
+    "generateblocks-pro/form-field",
+    "generateblocks-pro/form-field-control",
+    "generateblocks-pro/form-field-label"
+  ]
+}

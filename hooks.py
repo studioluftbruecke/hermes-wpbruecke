@@ -10,13 +10,20 @@ gateway, so every hook first checks that WPBrücke is on in the running profile.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import itertools
 import json
+import os
 import re
+import shlex
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from . import profile as profile_mod
+from . import redact as redact_mod
 
 RULE_PREFIX = "plugin_rule:"
 RULE_NS = "wpbruecke:"
@@ -126,89 +133,856 @@ def make_observer(tickets: Tickets = TICKETS):
 
 
 # --- The agent may not quietly loosen its own guardrails ---------------------------------------------
-# Watched: this profile's config.yaml and .env, the plugin copy it loaded, WPBrücke's data folder (the
-# site files carry the access level and automations), and `hermes` commands that change this
-# profile's settings or this plugin. Reads (cat, grep, hermes config get) pass.
+#
+# The guard watches this profile's own settings: its config.yaml and .env, the plugin copy it loaded,
+# WPBrücke's data folder (site files carry the access level, packs, build.gates and automations),
+# `hermes` commands that change this profile or this plugin, and WPBrücke's Desktop page mutation routes.
+# The same names elsewhere (another profile's config, a repo's .env, a checkout of this plugin that is
+# not the loaded one, another plugin's data) are not its business.
+#
+# A shell command is judged in two steps. First: can it write? It cannot when every part of its pipeline
+# is a reader (_READERS, _SUBCOMMAND_READERS) without a writing argument and nothing is redirected into
+# a file. Code for execute_code is never a reader. Second, only for a command that may write: where do
+# the names in it point (_named)? A relative name is read in the folder the call starts in; when unknown,
+# it fails closed as possibly this profile.
 
 GUARDED_TOOLS = ("write_file", "patch", "terminal", "execute_code")
 PLUGIN_DIR = "wpbruecke"
 DATA_MARKER = "agent-plugin-wpbruecke"
+_DATA_FOLDERS = (f"plugin-data/{PLUGIN_DIR}", f"plugin-data/agent-plugin-{PLUGIN_DIR}-")
 _SETTINGS_FILES = ("config.yaml", ".env")
 _SETTINGS_KEYS = ("plugins.entries.wpbruecke", "approvals.mode")
-_BARE_FILE_RE = re.compile(r"(?:^|[\s'\"=(<>|;&,])(?:\./)?(?:config\.yaml|\.env)(?=$|[\s'\"),;|&>])")
+_PATH_WORD_RE = re.compile(r"[\w.~${}/+@%*?,-]+")
+_GLOB_CHARS = frozenset("*?[")
+_BRACE_RE = re.compile(r"(?<!\$)\{([^{}]*,[^{}]*)\}")
 _HARMLESS_REDIRECT_RE = re.compile(r"\d*>&\d+|\d*>\s*/dev/null")
-_WRITE_RE = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\b(rm|mv|cp|truncate|chmod|install|dd|ln)\b|"
-                       r"\b(python3?|perl|ruby|node|bash|sh|zsh)\b|\bconfig\s+(set|unset|edit|migrate|reset)\b|"
-                       r"\bplugins\s+(disable|enable|install|remove|uninstall)\b")
+_READERS: dict = {
+    **dict.fromkeys(("cat", "head", "tail", "less", "grep", "rg", "ls", "stat", "wc", "diff", "file",
+                     "cd", "pwd", "echo", "test", "[", "cut", "tr", "nl", "jq", "du")),
+    "find": re.compile(r"-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)"),
+    "sort": re.compile(r"-[a-zA-Z]*o.*", re.S),
+    "uniq": re.compile(r"[^-].*", re.S),
+    "sed": re.compile(r"-[a-zA-Z]*[if].*|.*(?:^|[^\w.-])[wWe](?:\s+\S|$).*", re.S),
+    "awk": re.compile(r"-[if].*|.*(?:>|\||system).*", re.S),
+    "yq": re.compile(r"-[a-zA-Z]*[is].*", re.S),
+}
+_LONG_WRITERS: dict = {
+    "sed": ("in-place", "file"),
+    "sort": ("output",),
+    "awk": ("include", "file", "load"),
+    "git": ("output", "open-files-in-pager", "config-env", "git-dir", "work-tree"),
+    "docker-compose": ("output",),
+    "yq": ("inplace", "split-exp"),
+}
+_SUBCOMMAND_READERS: dict = {
+    "git": (frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"}),
+            frozenset({"status", "diff", "log", "show", "grep", "blame", "ls-files", "ls-tree", "rev-parse",
+                       "describe", "cat-file", "shortlog", "check-ignore", "add", "commit"}),
+            re.compile(r"-O.*|-c", re.S)),
+    "docker-compose": (frozenset({"-f", "--file", "-p", "--project-name", "--project-directory", "--profile",
+                                  "--env-file", "--ansi", "--progress", "--parallel"}),
+                       frozenset({"config", "ps", "logs", "ls", "images", "top", "version"}),
+                       re.compile(r"-o", re.S)),
+}
+_SHELL_OPERATORS = frozenset("();<>|&")
+_QUOTES = str.maketrans("", "", "'\"")
+_SHELL_VAR_RE = re.compile(r"\$(\{)?(HERMES_HOME|HOME|OLDPWD|PWD)(?(1)(?::?[-=?][^}]*)?\}|(?![A-Za-z0-9_]))")
+_CD_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])|OLDPWD")
+_MOVE_RE = re.compile(_CD_RE.pattern + r"|(?<![\w-])-C(?!\s*['\"]?[/~$])")
+_LEADING_CD_RE = re.compile(r"\s*cd\s+(\S+)\s*(?:&&|$)")
+_RUNS_ANYWAY_RE = re.compile(r"[;\n()]|\|\||(?<![&>])&(?![&>])")
+_HERMES_FLAGS = r"(?P<flags>(?:\s+--?\w[\w-]*(?:=\S+)?(?:\s+[^\s-]\S*)?)*)\s+"
+_HERMES_READ_RE = re.compile(r"hermes" + _HERMES_FLAGS
+                             + r"(?:config\s+(?:get|show|path|env-path)|plugins\s+(?:list|show))\b")
+_HERMES_CALL_RE = re.compile(r"(?:\bhermes(?![\w.-])|\bhermes_cli(?:\.main)?(?![\w.]))" + _HERMES_FLAGS
+                             + r"(?:import\b|config\s+(?:set|unset|edit|migrate|reset)\b|"
+                             r"plugins\s+(?:disable|enable|install|remove|uninstall|update)\b(?P<plugin>[^|;&\n]*))")
+_PROFILE_FLAG_RE = re.compile(r"(?:-p|--profile)(?:\s+|=)([\w.-]+)")
+_PAGE_ROUTE_RE = re.compile(rf"/api/plugins/{PLUGIN_DIR}/"
+                            r"(?:sites/[^/\s'\"]+/(confirm|revoke)|"
+                            r"desk/[^/\s'\"]+/(publish|schedule|apply)|"
+                            r"build/[^/\s'\"]+/(gate))(?![\w-])")
+_ENV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])((?:[A-Z0-9_]*_)?(?:KEY\d*|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)=)"
+    r"(\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s&\"'<>]+)"
+)
+
 PLUGIN_ROOT = Path(__file__).resolve().parent
+_HINTS = (PLUGIN_DIR, PLUGIN_ROOT.name.lower(), "plugin-data", "hermes", *_SETTINGS_FILES, *_SETTINGS_KEYS)
+_KINDS = ("code", "data", "settings", "holder")
+_WHAT = {
+    "code": "runs a command that can change WPBrücke's own code",
+    "data": "runs a command that can change WPBrücke's site files or desk",
+    "settings": "runs a command that touches config.yaml, .env or WPBrücke's settings",
+    "hermes": "changes Hermes settings through the hermes command",
+    "holder": "runs a command that can change a folder that holds WPBrücke's settings, data or code",
+    "confirm": "confirms a site's access level through WPBrücke's page route",
+    "revoke": "revokes a site's access through WPBrücke's page route",
+    "publish": "publishes a desk item through WPBrücke's page route",
+    "schedule": "schedules a desk item through WPBrücke's page route",
+    "apply": "applies a staged copy through WPBrücke's page route",
+    "gate": "decides a build gate through WPBrücke's page route",
+}
 
 
-def settings_touch(tool_name: str, args: Any, home: Optional[Path]) -> Optional[str]:
+def _code_roots(home: Optional[Path]) -> list:
+    roots = [PLUGIN_ROOT]
+    if home is not None:
+        link = Path(home) / "plugins" / PLUGIN_DIR
+        roots.append(link)
+        try:
+            roots.append(link.resolve())
+        except OSError:
+            pass
+    return roots
+
+
+def _is_plugin_code(path: Path, home: Optional[Path]) -> bool:
+    if not path.is_absolute():
+        return f"plugins/{PLUGIN_DIR}/" in f"{path.as_posix()}/"
+    candidates = [path]
+    try:
+        candidates.append(path.resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    for p in candidates:
+        for root in _code_roots(home):
+            try:
+                p.relative_to(root)
+                return True
+            except ValueError:
+                continue
+    return False
+
+
+def _variants(path: Path) -> set:
+    out = {os.path.normpath(str(path))}
+    try:
+        out.add(str(path.resolve()))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return out
+
+
+def _spellings(path: Path) -> set:
+    return {v.lower() for v in _variants(path)}
+
+
+def _is_plugin_data(path: Path, home: Optional[Path]) -> bool:
+    if home is None or not path.is_absolute():
+        markers = list(_DATA_FOLDERS)
+    else:
+        markers = [f"{h}/{d}" for h in _spellings(Path(home)) for d in _DATA_FOLDERS]
+    return any(marker in spelling for spelling in _spellings(path) for marker in markers)
+
+
+def _user_homes(home: Optional[Path]) -> list:
+    homes = [str(Path.home())]
+    if home is not None and (Path(home) / "home").is_dir():
+        homes.append(str(Path(home) / "home"))
+    return homes
+
+
+def _tilde(word: str, user_home: str) -> str:
+    if word == "~" or word.startswith("~/"):
+        return user_home + word[1:]
+    return os.path.expanduser(word)
+
+
+def _expand_vars(text: str, home: Path, user_home: str) -> str:
+    values = {"HERMES_HOME": str(home), "HOME": user_home, "PWD": ".", "OLDPWD": "."}
+    return _SHELL_VAR_RE.sub(lambda m: values[m.group(2)], text)
+
+
+def _expand(word: str, home: Path, user_home: str) -> str:
+    return _tilde(_expand_vars(word, home, user_home), user_home)
+
+
+def _start_folder(command: str, workdir: Any, home: Path, user_home: str, moves_re: "re.Pattern" = _MOVE_RE) -> str:
+    folder = _tilde(str(workdir or ""), user_home)
+    moves = len(moves_re.findall(command))
+    if moves:
+        lead = _LEADING_CD_RE.match(command)
+        if not lead or moves > 1 or _RUNS_ANYWAY_RE.search(command, lead.end()):
+            return ""
+        target = _expand(lead.group(1).translate(_QUOTES), home, user_home)
+        if target.startswith(("-", "~")) or "$" in target or "`" in target:
+            return ""
+        folder = os.path.join(folder, target)
+    return os.path.normpath(folder) if os.path.isabs(folder) else ""
+
+
+def _relative_data(word: str) -> bool:
+    return any(d in os.path.normpath(word).lower() for d in _DATA_FOLDERS)
+
+
+def _braces(word: str, limit: int = 64) -> list:
+    out, todo = [], [word]
+    while todo and len(out) + len(todo) <= limit:
+        w = todo.pop()
+        m = _BRACE_RE.search(w)
+        if not m:
+            out.append(w)
+            continue
+        todo.extend(w[:m.start()] + alt + w[m.end():] for alt in m.group(1).split(","))
+    return out + todo
+
+
+def _words(flat: str, user_home: str) -> set:
+    out = set()
+    for word in set(_PATH_WORD_RE.findall(flat)):
+        for whole in _braces(word):
+            for part in whole.split(","):
+                part = part.strip("{}")
+                if part:
+                    out.add(_tilde(part, user_home))
+    return out
+
+
+class _Targets:
+    def __init__(self, home: Path) -> None:
+        data = [home / "plugin-data" / PLUGIN_DIR]
+        try:
+            data += sorted((home / "plugin-data").glob(f"agent-plugin-{PLUGIN_DIR}-*"))
+        except (OSError, ValueError):
+            pass
+        self.files = set().union(*(_spellings(home / n) for n in _SETTINGS_FILES))
+        self.data = set().union(*(_spellings(d) for d in data))
+        self.code = set().union(*(_spellings(r) for r in _code_roots(home)))
+        self.holders = {str(parent) for s in self.files | self.data | self.code
+                        for parent in Path(s).parents if str(parent) != "/"}
+        self.roots = _code_roots(home)
+
+    def glob(self, pattern: str) -> set:
+        kinds = (("settings", self.files), ("data", self.data), ("code", self.code), ("holder", self.holders))
+        parts = pattern.split("/")
+        return {kind for kind, spellings in kinds if any(_glob_hit(s.split("/"), parts) for s in spellings)}
+
+    def at(self, place: str, home: Path) -> set:
+        if _GLOB_CHARS.intersection(place):
+            return self.glob(os.path.normpath(place).lower())
+        path, spellings = Path(place), _spellings(Path(place))
+        return {kind for kind, hit in (
+            ("code", _is_plugin_code(path, home)), ("data", _is_plugin_data(path, home)),
+            ("settings", bool(spellings & self.files)), ("holder", bool(spellings & self.holders))) if hit}
+
+    def names(self) -> set:
+        out = {Path(s).name for s in self.files | self.data | self.code | self.holders}
+        for root in self.roots:
+            for _, folders, files in itertools.islice(os.walk(root), 200):
+                out.update(n.lower() for n in folders + files if n != "__pycache__" and not n.endswith(".pyc"))
+        return out
+
+
+def _glob_hit(name: list, pattern: list) -> bool:
+    return len(name) == len(pattern) and all(fnmatch.fnmatchcase(n, p) for n, p in zip(name, pattern))
+
+
+def _named(text: str, home: Optional[Path], workdir: Any = None, session: Any = None, shell: bool = False
+           ) -> Optional[str]:
+    if home is None:
+        return _named_once(text, None, workdir, str(Path.home()))
+    found = {_named_once(text, Path(home), workdir, user_home, session, shell) for user_home in _user_homes(home)}
+    return next((kind for kind in _KINDS if kind in found), None)
+
+
+def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, session: Any = None,
+                shell: bool = False) -> Optional[str]:
+    flat = text.translate(_QUOTES)
+    if home is None:
+        low = flat.lower()
+        return ("code" if str(PLUGIN_ROOT).lower() in low else "data" if any(f in low for f in _DATA_FOLDERS)
+                else "settings" if any(n in low for n in _SETTINGS_FILES) else None)
+    home = Path(home)
+    targets = _Targets(home)
+    readable = not shell or _names_readable(text, scripts=False)
+    start = _start_folder(text, workdir or session, home, user_home) if readable else ""
+    shell_start = _start_folder(text, workdir or session, home, user_home, _CD_RE) if shell and readable else ""
+    found = _replaced_kinds(text, home, user_home, shell_start, targets) if shell else set()
+    moves = bool(_MOVE_RE.search(text))
+    if shell and not (workdir or moves or any(h in text.lower() for h in _HINTS)):
+        return next((kind for kind in _KINDS if kind in found), None)
+    written = _written_only(text) if shell else None
+    if written is not None:
+        text, flat = written, written.translate(_QUOTES)
+    own = start if (workdir or moves) else ""
+    words = _words(_expand_vars(flat, home, user_home), user_home) | ({own} if own else set())
+    plain = {w for w in words if not _GLOB_CHARS.intersection(w)}
+    variants = {w: _variants(Path(w)) for w in plain if os.path.isabs(w)}
+    named_folders = set().union(*variants.values())
+    folders = named_folders | (_variants(Path(start)) if start else set())
+    at_start = _spellings(Path(own)) if own else set()
+    hints = (PLUGIN_DIR, PLUGIN_ROOT.name.lower())
+
+    made: dict = {}
+    for part in _pipeline(text) or []:
+        for arg in part[1:]:
+            key = os.path.normpath(_expand(arg, home, user_home)).lower()
+            made[key] = made.get(key, True) and part[0].rpartition("/")[2] == "mkdir"
+    only_made = {k for k, v in made.items() if v}
+
+    def holder(spellings: set) -> bool:
+        return bool(spellings & targets.holders) and not spellings & at_start and not spellings & only_made
+
+    for word in words:
+        low = os.path.normpath(word).lower()
+        if word not in plain:
+            bases = [""] if os.path.isabs(word) else folders
+            for base in bases:
+                found |= targets.glob(os.path.normpath(os.path.join(base, word)).lower())
+            if not start and not os.path.isabs(word):
+                tail = "*/" + low.replace("../", "")
+                found |= {"settings"} if any(fnmatch.fnmatchcase(f, tail) for f in targets.files) else set()
+            continue
+        if word in variants:
+            path = Path(word)
+            spellings = {v.lower() for v in variants[word]}
+            found.update(kind for kind, hit in (
+                ("code", _is_plugin_code(path, home)), ("data", _is_plugin_data(path, home)),
+                ("settings", bool(spellings & targets.files)), ("holder", holder(spellings))) if hit)
+            continue
+        first = low.split("/", 1)[0]
+        if not (os.path.basename(low) in _SETTINGS_FILES or any(h in low for h in hints)
+                or first in ("plugin-data", "plugins") or set(low.split("/")) <= {".", ".."}):
+            continue
+        places = [Path(os.path.join(folder, word)) for folder in folders]
+        tail = "/" + low.replace("../", "")
+        found.update(kind for kind, hit in (
+            ("code", any(_is_plugin_code(p, home) for p in places)),
+            ("data", any(_is_plugin_data(p, home) for p in places) or (not start and _relative_data(word))),
+            ("settings", any(_spellings(p) & targets.files for p in places)
+             or (not start and any(f.endswith(tail) for f in targets.files))),
+            ("holder", any(holder(_spellings(Path(os.path.join(f, word)))) for f in named_folders))) if hit)
+    return next((kind for kind in _KINDS if kind in found), None)
+
+
+_REMOVERS = frozenset({"rm", "rmdir", "unlink", "shred"})
+_WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "nohup", "time", "command", "builtin", "exec"})
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
+_FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+_XARGS_VALUED = frozenset({"-I", "-n", "-P", "-L", "-l", "-s", "-d", "-E", "-e", "-a", "-j", "--arg-file",
+                           "--delimiter", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--jobs"})
+
+
+def _commands(command: str) -> Optional[list]:
+    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\\\n", " ").replace("\n", " ; ")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    parts, words, skip = [], [], False
+    for token in tokens:
+        if skip:
+            skip = False
+        elif token and _SHELL_OPERATORS.issuperset(token):
+            skip = bool(set(token) & set("<>"))
+            if not skip:
+                parts.append(words)
+                words = []
+        else:
+            words.append(token)
+    parts.append(words)
+    out = []
+    for words in parts:
+        while words and (_ASSIGNMENT_RE.match(words[0]) or words[0].rpartition("/")[2] in _WRAPPERS):
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[1:]
+        if words:
+            out.append(words)
+    return out
+
+
+def _replaced(command: str) -> "tuple[list, bool]":
+    out, here = [], False
+    for words in _commands(command) or []:
+        name, args = words[0].rpartition("/")[2], words[1:]
+        plain = [a for a in args if not a.startswith("-") or a == "-"]
+        if name in ("xargs", "parallel"):
+            inner = _xargs_command(args)
+            if inner and not _part_reads(inner):
+                out += [(w, None) for part in _commands(command) or [] for w in part[1:] if not w.startswith("-")]
+        elif name in _REMOVERS:
+            out += [(w, None) for w in plain]
+        elif name in ("cp", "mv", "ln", "install"):
+            out += _copied(name, args)
+        elif name == "rsync" and len(plain) >= 2:
+            out.append((plain[-1], None))
+        elif name == "tar" and _tar_extracts(args):
+            folder = _option_value(args, ("-C", "--directory"))
+            here = here or folder is None
+            out += [(folder, None)] if folder else []
+        elif name == "unzip" and not {"-l", "-t", "-v", "-Z"} & set(args):
+            folder = _option_value(args, ("-d",))
+            here = here or folder is None
+            out += [(folder, None)] if folder else []
+        elif name == "find" and _FIND_ACTIONS & set(args):
+            paths = list(itertools.takewhile(lambda a: not a.startswith(("-", "(", "!", ")")), args))
+            out += [(p, _find_names(args)) for p in paths or ["."]]
+    return out, here
+
+
+def _xargs_command(args: list) -> list:
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in _XARGS_VALUED else 1
+    return args[i:]
+
+
+def _copied(name: str, args: list) -> list:
+    folder = _option_value(args, ("-t", "--target-directory"))
+    plain, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ("-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group"):
+            skip = True
+        elif not arg.startswith("-") or arg == "-":
+            plain.append(arg)
+    if folder is None:
+        if len(plain) < 2:
+            return []
+        folder, sources = plain[-1], plain[:-1]
+    else:
+        sources = plain
+    flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+    whole = name == "cp" and (bool(set(flags) & set("rRa")) or "--recursive" in args or "--archive" in args)
+    whole = whole or any(_GLOB_CHARS.intersection(s) for s in sources)
+    out = [(s, None) for s in sources] if name == "mv" else []
+    names = None if whole else tuple(os.path.basename(s.rstrip("/")) or s for s in sources)
+    return out + [(folder, names)]
+
+
+def _option_value(args: list, options: tuple) -> Optional[str]:
+    value = None
+    for i, arg in enumerate(args):
+        if arg in options and i + 1 < len(args):
+            value = args[i + 1]
+        for option in options:
+            if option.startswith("--") and arg.startswith(option + "="):
+                value = arg.split("=", 1)[1]
+    return value
+
+
+def _tar_extracts(args: list) -> bool:
+    first = args[0] if args else ""
+    return (("x" in first and not first.startswith("-"))
+            or any(a.startswith("-") and not a.startswith("--") and "x" in a for a in args)
+            or bool({"--extract", "--get"} & set(args)))
+
+
+class _OnlyNamed(tuple):
+    pass
+
+
+def _find_names(args: list) -> "Optional[_OnlyNamed]":
+    if {"-o", "-or", "!", "-not", "-path", "-wholename", "-regex", "-iregex", "-ipath"} & set(args):
+        return None
+    names = [args[i + 1].lower() for i, a in enumerate(args[:-1]) if a in ("-name", "-iname")]
+    return _OnlyNamed(names) if names else None
+
+
+def _replaced_kinds(command: str, home: Path, user_home: str, start: str, targets: _Targets) -> set:
+    replaced, here = _replaced(command)
+    named = {w for w in _words(_expand_vars(command.translate(_QUOTES), home, user_home), user_home)
+             if os.path.isabs(w) and not _GLOB_CHARS.intersection(w)}
+    bases = [start] if start else sorted(named)
+    found = targets.at(start, home) if here and start else set()
+    for word, names in replaced:
+        word = _expand(word, home, user_home)
+        for place in [word] if os.path.isabs(word) else [os.path.join(b, word) for b in bases]:
+            place = os.path.normpath(place)
+            if isinstance(names, _OnlyNamed):
+                guarded = targets.names()
+                if any(fnmatch.fnmatchcase(n, pattern) for n in guarded for pattern in names):
+                    found |= targets.at(place, home)
+            elif names is None:
+                found |= targets.at(place, home)
+            elif os.path.isdir(place) or word.endswith("/"):
+                found |= set().union(*(targets.at(os.path.join(place, n), home) for n in names))
+            else:
+                found |= targets.at(place, home)
+    return found
+
+
+def _names_settings_key(lowered: str, tool_name: str) -> bool:
+    return (any(key in lowered for key in _SETTINGS_KEYS)
+            and (tool_name != "terminal" or any(name in lowered for name in _SETTINGS_FILES)))
+
+
+def _hermes_changes_here(lowered: str, home: Optional[Path]) -> bool:
+    here = profile_mod.current_name(home) if home is not None else ""
+    for m in _HERMES_CALL_RE.finditer(lowered):
+        prof = _PROFILE_FLAG_RE.search(m.group("flags"))
+        if here and prof and prof.group(1) != here:
+            continue
+        args = m.group("plugin")
+        if args is not None:
+            names = [a for a in args.split() if not a.startswith("-")]
+            if names and not any(PLUGIN_DIR in a for a in names):
+                continue
+        return True
+    return False
+
+
+def _pipeline(command: str) -> Optional[list]:
+    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\\\n", " ").replace("\n", " ; ")
+    if "`" in text or "$(" in text:
+        return None
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    parts: list = [[]]
+    for token in tokens:
+        if not _SHELL_OPERATORS.issuperset(token):
+            parts[-1].append(token)
+        elif _SHELL_OPERATORS.intersection(token) - {"|", ";", "&"}:
+            return None
+        else:
+            parts.append([])
+    return [p for p in parts if p]
+
+
+def _subcommand(args: list, valued: frozenset) -> str:
+    skip = False
+    for arg in args:
+        if skip or arg.startswith("-"):
+            skip = not skip and arg in valued
+            continue
+        return arg
+    return ""
+
+
+def _long_writes(args: list, longs: tuple) -> bool:
+    for arg in args:
+        if arg.startswith("--") and len(arg) > 2:
+            given = arg[2:].split("=", 1)[0]
+            if any(option.startswith(given) for option in longs):
+                return True
+    return False
+
+
+def _part_reads(words: list) -> bool:
+    name, args = words[0].rpartition("/")[2], words[1:]
+    if name == "hermes":
+        call = " ".join(["hermes", *args]).lower()
+        return bool(_HERMES_READ_RE.match(call)) or ("--help" in args and "--" not in args)
+    if name == "docker" and args[:1] == ["compose"]:
+        name, args = "docker-compose", args[1:]
+    if name in _SUBCOMMAND_READERS:
+        valued, subcommands, writes = _SUBCOMMAND_READERS[name]
+        if _subcommand(args, valued) not in subcommands:
+            return False
+    elif name in _READERS:
+        writes = _READERS[name]
+    else:
+        return False
+    if _long_writes(args, _LONG_WRITERS.get(name, ())):
+        return False
+    return writes is None or not any(writes.fullmatch(arg) for arg in args)
+
+
+def _only_reads(command: str) -> bool:
+    parts = _pipeline(command)
+    return parts is not None and all(_part_reads(words) for words in parts)
+
+
+_CP_FLAGS = frozenset("RrpfinvuxLHT")
+_CP_LONG = frozenset({"--recursive", "--force", "--verbose", "--update", "--no-clobber", "--interactive",
+                      "--dereference", "--parents", "--preserve", "--one-file-system"})
+_TAR_FLAGS = frozenset("czjJvp")
+_TAR_LONG = frozenset({"--create", "--gzip", "--bzip2", "--xz", "--zstd", "--verbose", "--exclude-vcs"})
+
+
+def _cp_written(args: list) -> Optional[list]:
+    plain = []
+    for arg in args:
+        if arg.startswith("--") and len(arg) > 2:
+            if arg not in _CP_LONG and not arg.startswith(("--preserve=", "--no-preserve=")):
+                return None
+        elif arg.startswith("-") and len(arg) > 1:
+            if not set(arg[1:]) <= _CP_FLAGS:
+                return None
+        else:
+            plain.append(arg)
+    flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+    recursive = bool(set(flags) & set("rR")) or "--recursive" in args
+    if recursive and "L" not in flags and "--dereference" not in args:
+        return None
+    return [plain[-1]] if len(plain) >= 2 else None
+
+
+def _tar_written(args: list) -> Optional[list]:
+    args, archive, create = list(args), None, False
+    if args and not args[0].startswith("-"):
+        letters = args.pop(0)
+        if not set(letters) <= _TAR_FLAGS | {"f"} or letters.count("f") > 1:
+            return None
+        create = "c" in letters
+        if "f" in letters:
+            if not args:
+                return None
+            archive = args.pop(0)
+    while args:
+        arg = args.pop(0)
+        if arg in ("-C", "--directory", "-f", "--file"):
+            if not args:
+                return None
+            value = args.pop(0)
+            archive = value if arg in ("-f", "--file") else archive
+        elif arg.startswith("--file="):
+            archive = arg.split("=", 1)[1]
+        elif arg.startswith(("--directory=", "--exclude=")) or arg in _TAR_LONG:
+            create = create or arg == "--create"
+        elif arg.startswith("-") and len(arg) > 1 and not arg.startswith("--"):
+            letters = arg[1:]
+            if not set(letters) <= _TAR_FLAGS | {"f"} or ("f" in letters and not letters.endswith("f")):
+                return None
+            create = create or "c" in letters
+            if letters.endswith("f"):
+                if not args:
+                    return None
+                archive = args.pop(0)
+        elif arg.startswith("-"):
+            return None
+    if not create or archive is None:
+        return None
+    return [] if archive == "-" else [archive]
+
+
+def _written_only(command: str) -> Optional[str]:
+    parts = _pipeline(command)
+    if not parts or len(parts) != 1:
+        return None
+    words = parts[0]
+    name = words[0].rpartition("/")[2]
+    written = _cp_written(words[1:]) if name == "cp" else _tar_written(words[1:]) if name == "tar" else None
+    return None if written is None else " ".join(shlex.quote(w) for w in written)
+
+
+_FOLDER_UNSEEN = frozenset({"source", ".", "eval", "exec", "alias"})
+_SHELL_WORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
+                          "select", "function", "time", "!", "{", "}"})
+_PLAIN_NAME_RE = re.compile(r"[\w./+:@%\[-]+")
+
+
+def _raw_words(command: str) -> Optional[list]:
+    out, word, quote, i = [], "", "", 0
+    text = command.replace("\\\n", " ")
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'" and i + 1 < len(text):
+            word, i = word + text[i:i + 2], i + 2
+            continue
+        if quote:
+            quote = "" if c == quote else quote
+            word += c
+        elif c in "'\"":
+            quote, word = c, word + c
+        elif c.isspace() or c in _SHELL_OPERATORS:
+            out += [word] if word else []
+            out += [c] if c == "\n" or c in _SHELL_OPERATORS else []
+            word = ""
+        else:
+            word += c
+        i += 1
+    return None if quote else out + ([word] if word else [])
+
+
+def _names_readable(command: str, scripts: bool = True) -> bool:
+    words = _raw_words(command)
+    if words is None:
+        return False
+    first = True
+    for word in words:
+        if word in _SHELL_OPERATORS or word == "\n":
+            first = word not in "<>"
+        elif first and not (_ASSIGNMENT_RE.match(word) or word in _SHELL_WORDS):
+            if not _PLAIN_NAME_RE.fullmatch(word) or (scripts and word in _FOLDER_UNSEEN):
+                return False
+            first = False
+    return True
+
+
+class SessionFolders:
+    """Tracks the shell's working folder per session when ``session_cwd`` is supplied."""
+    LIMIT = 256
+
+    def __init__(self, session_cwd: Optional[Callable[[], str]] = None) -> None:
+        self._session_cwd = session_cwd
+        self._seen: dict = {}
+        self._lock = threading.Lock()
+
+    def where(self, key: str) -> Optional[frozenset]:
+        with self._lock:
+            if key in self._seen:
+                return self._seen[key]
+        if self._session_cwd is None:
+            return None
+        try:
+            folder = str(self._session_cwd() or "").strip()
+        except Exception:
+            return None
+        return frozenset({os.path.normpath(folder)}) if os.path.isabs(folder) else None
+
+    def forget(self, key: str) -> None:
+        with self._lock:
+            self._seen.pop(key, None)
+
+    def follow(self, key: str, tool_name: str, args: Any, home: Optional[Path]) -> None:
+        if not key or tool_name != "terminal" or not isinstance(args, dict):
+            return
+        if args.get("workdir"):
+            return
+        command = str(args.get("command") or "")
+        readable = _names_readable(command, scripts=True)
+        if readable and not _CD_RE.search(command):
+            return
+        before = self.where(key)
+        after: Optional[frozenset] = None
+        if readable and before is not None and home is not None:
+            moves = {(folder, _start_folder(command, folder, Path(home), user_home, _CD_RE))
+                     for folder in before for user_home in _user_homes(home)}
+            if all(target for _, target in moves):
+                after = frozenset().union(*({target} if os.path.isdir(target) and os.access(target, os.X_OK)
+                                            else {folder, target} for folder, target in moves))
+        with self._lock:
+            self._seen.pop(key, None)
+            self._seen[key] = after
+            while len(self._seen) > self.LIMIT:
+                self._seen.pop(next(iter(self._seen)))
+
+
+def _file_touch(raw: str, path: Path, home: Optional[Path]) -> Optional[str]:
+    if _is_plugin_code(path, home):
+        return f"edits WPBrücke's own code ({raw})"
+    if _is_plugin_data(path, home):
+        return f"edits WPBrücke's site files or desk ({raw})"
+    names = set(_SETTINGS_FILES)
+    if home is not None and path.is_absolute():
+        if _spellings(path) & set().union(*(_spellings(home / n) for n in names)):
+            return f"edits {path}"
+        return None
+    return f"edits {raw}" if path.name in names else None
+
+
+def settings_touch(tool_name: str, args: Any, home: Optional[Path], *,
+                   cwds: Optional[frozenset] = None) -> Optional[str]:
+    """What a tool call would change in this profile's guardrails, or None."""
     if tool_name not in GUARDED_TOOLS or not isinstance(args, dict):
         return None
     if tool_name in ("write_file", "patch"):
         raw = str(args.get("path") or "")
         if not raw:
             return None
-        path = Path(raw).expanduser()
-        text = path.as_posix()
-        if DATA_MARKER in text:
-            return f"edits WPBrücke's site files or desk ({raw})"
-        roots = [PLUGIN_ROOT]
-        if home is not None:
-            link = Path(home) / "plugins" / PLUGIN_DIR
-            roots += [link]
-            try:
-                roots.append(link.resolve())
-            except OSError:
-                pass
-        for root in roots:
-            try:
-                (path.resolve() if path.is_absolute() else path).relative_to(root)
-                return f"edits WPBrücke's own code ({raw})"
-            except (ValueError, OSError):
-                continue
-        if not path.is_absolute() and f"plugins/{PLUGIN_DIR}/" in f"{text}/":
-            return f"edits WPBrücke's own code ({raw})"
-        if home is not None and path.is_absolute():
-            return f"edits {path}" if path.resolve() in {(Path(home) / n).resolve() for n in _SETTINGS_FILES} else None
-        return f"edits {raw}" if path.name in _SETTINGS_FILES else None
-    text = str(args.get("command") or args.get("code") or "")
-    lowered = text.lower()
-    if tool_name == "terminal" and (not _WRITE_RE.search(_HARMLESS_REDIRECT_RE.sub(" ", lowered)) or "--help" in lowered):
+        for user_home in _user_homes(home):
+            path = Path(_tilde(raw, user_home))
+            places = [path] if path.is_absolute() or not cwds else [Path(c) / path for c in sorted(cwds)]
+            for place in places:
+                what = _file_touch(raw, place, home)
+                if what:
+                    return what
         return None
-    if DATA_MARKER in lowered:
-        return "runs a command that can change WPBrücke's site files or desk"
-    if str(PLUGIN_ROOT).lower() in lowered or (home is not None and f"{str(home).lower()}/plugins/{PLUGIN_DIR}" in lowered):
-        return "runs a command that can change WPBrücke's own code"
-    names_file = _BARE_FILE_RE.search(lowered) or (home is not None and any(
-        f"{str(home).lower()}/{n}" in lowered for n in _SETTINGS_FILES))
-    if names_file or any(k in lowered for k in _SETTINGS_KEYS):
-        return "runs a command that touches config.yaml, .env or WPBrücke's settings"
-    if re.search(r"\bhermes\b.*\b(config\s+(set|unset|edit)|plugins\s+(disable|enable|remove|uninstall))\b", lowered) \
-            and ("wpbruecke" in lowered or "config" in lowered):
-        return "changes Hermes settings through the hermes command"
-    return None
+    text = str(args.get("command") or args.get("code") or "")
+    workdir = args.get("workdir") if tool_name == "terminal" else None
+    shell = tool_name == "terminal"
+    if shell and _only_reads(text):
+        return None
+    written = _written_only(text) if shell else None
+    lowered = (text if written is None else written).lower()
+    sessions = sorted(cwds) if cwds and not workdir else [None]
+    found = {_named(text, home, workdir, session, shell) for session in sessions}
+    kind = next((k for k in _KINDS if k in found), None)
+    if kind is None and _names_settings_key(lowered, tool_name):
+        kind = "settings"
+    if kind is None and "hermes" in lowered and _hermes_changes_here(lowered, home):
+        kind = "hermes"
+    if kind is None:
+        route = _PAGE_ROUTE_RE.search(lowered)
+        kind = next((g for g in route.groups() if g), None) if route else None
+    return _WHAT[kind] if kind else None
+
+
+def _scrub_env_assign(m: "re.Match") -> str:
+    val = m.group(2)
+    if val and val[0] in "\"'" and len(val) >= 2 and val[-1] == val[0]:
+        return m.group(1) + val[0] + redact_mod.MASK + val[0]
+    return m.group(1) + redact_mod.MASK
+
+
+def _call_excerpt(tool_name: str, args: Any, get_secret: Optional[Callable[[str], Optional[str]]] = None,
+                  limit: int = 180) -> str:
+    """A compact, secret-scrubbed excerpt of the command/path/code that triggered the guard."""
+    given = args if isinstance(args, dict) else {}
+    raw = str(given.get("path") if tool_name in ("write_file", "patch")
+              else given.get("command") if tool_name == "terminal"
+              else given.get("code") or "")
+    if not raw:
+        return ""
+    try:
+        known = redact_mod.known_secrets(get_secret)
+        scrubbed = redact_mod.scrub_text(raw, known, previews=False)
+        scrubbed = _ENV_SECRET_RE.sub(_scrub_env_assign, scrubbed)
+    except Exception:
+        return "[excerpt unavailable]"
+    compact = re.sub(r"\s+", " ", scrubbed).strip()
+    return compact if len(compact) <= limit else compact[:limit - 1].rstrip() + "…"
 
 
 def make_settings_guard(run_context: Callable[[], Any], enabled_here: Callable[[], bool],
-                        home: Callable[[], Optional[Path]]):
-    def wpbruecke_settings_guard(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any):
+                        home: Callable[[], Optional[Path]],
+                        session_cwd: Optional[Callable[[], str]] = None,
+                        get_secret: Optional[Callable[[str], Optional[str]]] = None):
+    """Hermes skips a hook that raises, so nothing here may raise: a check that fails asks, and a run
+    context that cannot be read counts as unattended."""
+    folders = SessionFolders(session_cwd)
+
+    def wpbruecke_settings_guard(tool_name: str = "", args: Any = None, session_id: str = "", task_id: str = "",
+                                 **_: Any):
         if tool_name not in GUARDED_TOOLS:
+            return None
+        try:
+            here = home()
+        except Exception:
+            here = None
+        key = str(task_id or session_id or "")
+        try:
+            what = settings_touch(tool_name, args, here, cwds=folders.where(key) if key else None)
+        except Exception:
+            what = "could not be checked by WPBrücke's settings guard"
+        try:
+            folders.follow(key, tool_name, args, here)
+        except Exception:
+            folders.forget(key)
+        if not what:
             return None
         try:
             if not enabled_here():
                 return None
-            what = settings_touch(tool_name, args, home())
         except Exception:
-            return None
-        if not what:
-            return None
-        reason = run_context().unattended_reason()
+            pass  # fail closed: keep the guard on
+        excerpt = _call_excerpt(tool_name, args, get_secret=get_secret)
+        try:
+            reason = run_context().unattended_reason()
+        except Exception:
+            reason = "WPBrücke could not verify whether a person is present"
         if reason:
-            return block("guardrail", f"This call {what}, which can change WPBrücke's own rules, and {reason}, so no "
-                                      "one can approve it.")
-        return {"action": "approve", "rule_key": f"{RULE_NS}settings:{tool_name}",
-                "message": (f"This call {what}. That can change WPBrücke's guardrails (a site's access level, "
-                            "automations, which password a site uses). Approve only if you asked for it.")}
+            detail = f" ({tool_name}: {excerpt})" if excerpt else ""
+            return block("guardrail", f"This call {what}{detail}, which can change WPBrücke's own rules, and "
+                                      f"{reason}, so no one can approve it.")
+        given = args if isinstance(args, dict) else {}
+        subject = str(given.get("path") or given.get("command") or given.get("code") or "")
+        digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:12]
+        trigger = f"\nTriggered by {tool_name}: {excerpt}" if excerpt else ""
+        return {"action": "approve", "rule_key": f"{RULE_NS}settings:{tool_name}:{digest}",
+                "message": (f"This call {what}.{trigger}\n"
+                            "That can change WPBrücke's guardrails (a site's access level, automations, "
+                            "which password a site uses). Approve only if you asked for it.")}
     return wpbruecke_settings_guard

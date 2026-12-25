@@ -8,6 +8,7 @@ reading with the level the person confirmed, and ``REQUIRED`` says which level e
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Optional
 
 LEVELS = ("read_public", "read", "drafts", "publish")      # rank 0..3
@@ -37,11 +38,66 @@ def true_caps(caps: Any) -> list:
     return []
 
 
-# Capabilities a plugin's own update steps add to WordPress roles. No WPBrücke path uses them, so they
-# are not part of what Hermes may do: Elementor 4.4.2 adds elementor_global_classes_* and
-# elementor_atomic_widgets_* to the Editor role on its first wp-admin visit after an install or update,
-# which stopped every Editor-keyed site until the person confirmed again.
+# Capabilities a plugin's own update/activation steps add to WordPress roles (RS50). No WPBrücke
+# core path escalates through them, so they do not lock out a confirmed site:
+# - Elementor 4.4.2 adds elementor_global_classes_* and elementor_atomic_widgets_* to Editor.
+# - The Events Calendar (measured P47) adds 40 *_tribe_events / *_tribe_venues / *_tribe_organizers /
+#   *_aggregator-records capabilities to Editor on activation.
 IGNORED_CAP_PREFIXES = ("elementor_",)
+IGNORED_CAP_PATTERNS = (
+    re.compile(r"^elementor_"),
+    re.compile(
+        r"^(?:delete|delete_others|delete_private|delete_published|edit|edit_others|edit_private|"
+        r"edit_published|publish|read_private)_(?:tribe_events|tribe_venues|tribe_organizers|aggregator-records)$"
+    ),
+)
+
+# Standard WordPress core capabilities across Subscriber..Editor (used only to highlight added
+# non-core capabilities in RS50 re-confirm wording; never weakens caps_fingerprint).
+_STANDARD_CORE_CAPS = frozenset({
+    "read", "level_0", "level_1", "level_2", "level_3", "level_4", "level_5", "level_6", "level_7",
+    "edit_posts", "delete_posts", "upload_files", "publish_posts", "edit_published_posts",
+    "delete_published_posts", "moderate_comments", "manage_categories", "manage_links",
+    "unfiltered_html", "edit_others_posts", "edit_pages", "edit_others_pages", "edit_published_pages",
+    "publish_pages", "delete_pages", "delete_others_pages", "delete_published_pages",
+    "delete_others_posts", "delete_private_posts", "edit_private_posts", "read_private_posts",
+    "delete_private_pages", "edit_private_pages", "read_private_pages",
+})
+
+PLUGIN_CAP_HINTS: tuple[tuple[str, str], ...] = (
+    ("fluentform", "Fluent Forms"),
+    ("fcrm_", "FluentCRM"),
+    ("fluentcrm", "FluentCRM"),
+    ("fluent_booking", "FluentBooking"),
+    ("fcal_", "FluentBooking"),
+    ("tribe_", "The Events Calendar"),
+    ("aggregator-records", "The Events Calendar"),
+    ("woocommerce", "WooCommerce"),
+    ("shop_order", "WooCommerce"),
+    ("shop_coupon", "WooCommerce"),
+    ("_product", "WooCommerce"),
+    ("elementor_", "Elementor"),
+    ("wpseo_", "Yoast SEO"),
+    ("rank_math", "Rank Math"),
+    ("seopress", "SEOPress"),
+)
+
+
+def is_ignored_cap(cap: str) -> bool:
+    """True when ``cap`` is a measured pack-plugin capability ignored by ``caps_fingerprint`` (RS50)."""
+    if cap.startswith(IGNORED_CAP_PREFIXES):
+        return True
+    return any(p.match(cap) for p in IGNORED_CAP_PATTERNS)
+
+
+def _infer_cap_plugins(caps: list[str]) -> list[str]:
+    found: list[str] = []
+    for cap in caps:
+        low = cap.lower()
+        for needle, label in PLUGIN_CAP_HINTS:
+            if needle in low and label not in found:
+                found.append(label)
+    return found
 
 
 def _fp(names: list) -> str:
@@ -50,8 +106,9 @@ def _fp(names: list) -> str:
 
 def caps_fingerprint(caps: Any, roles: Any = ()) -> str:
     """First 12 hex of sha256 of the sorted true caps joined by ``,`` (role-name caps and
-    IGNORED_CAP_PREFIXES excluded)."""
-    return _fp([c for c in true_caps(caps) if c not in set(roles or ()) and not c.startswith(IGNORED_CAP_PREFIXES)])
+    ignored pack-plugin capability patterns excluded)."""
+    role_set = set(roles or ())
+    return _fp([c for c in true_caps(caps) if c not in role_set and not is_ignored_cap(c)])
 
 
 def legacy_caps_fingerprint(caps: Any, roles: Any = ()) -> str:
@@ -140,12 +197,24 @@ STOP_REASONS = {
 }
 
 
-def stop_reason(access: Optional[dict], live_level: str, live_fp: Any = "") -> Optional[str]:
+def stop_reason(access: Optional[dict], live_level: str, live_fp: Any = "", *, live_caps: Any = None,
+                baseline_caps: Any = None) -> Optional[str]:
     if not access or effective(access, live_level, live_fp)[0] != "stopped":
         return None
     if live_level not in LEVELS:
         return STOP_REASONS["gone"]
-    return STOP_REASONS["wider"] if rank(live_level) > rank(access.get("level")) else STOP_REASONS["changed"]
+    if rank(live_level) > rank(access.get("level")):
+        return STOP_REASONS["wider"]
+    if live_caps is not None:
+        live_list = [c for c in true_caps(live_caps) if not is_ignored_cap(c)]
+        base_set = set(true_caps(baseline_caps)) if baseline_caps is not None else _STANDARD_CORE_CAPS
+        added = [c for c in live_list if c not in base_set]
+        if added:
+            shown = ", ".join(added[:4]) + (f" (+{len(added) - 4} more)" if len(added) > 4 else "")
+            plugins = _infer_cap_plugins(added)
+            by_plugin = f" — likely added by {', '.join(plugins)}" if plugins else ""
+            return f"the role's rights changed (added: {shown}{by_plugin}); confirm again on the WPBrücke page"
+    return STOP_REASONS["changed"]
 
 
 # --- What each level allows (contract § 7): one registry every tool, route and the tick reads -----

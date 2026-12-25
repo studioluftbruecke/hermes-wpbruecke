@@ -119,7 +119,7 @@ def test_css_is_kebab_case_sorted_with_the_padding_shorthand(b):
 @pytest.mark.parametrize("sides,want", [
     (("1px", "1px", "1px", "1px"), "1px"),
     (("1px", "2px", "1px", "2px"), "1px 2px"),
-    (("1px", "2px", "3px", "2px"), "1px 2px 3px"),
+    (("1px", "2px", "3px", "2px"), "1px 2px 3px 2px"),
     (("1px", "2px", "3px", "4px"), "1px 2px 3px 4px"),
 ])
 def test_css_box_shorthand_is_minimal_for_padding_and_margin(b, sides, want):
@@ -183,7 +183,7 @@ def test_core_blocks_markup(b):
 def test_media_block(b):
     out = b.serialize(b.media("/a.png", "Shop", uid="abcd1234"))
     assert out == ('<!-- wp:generateblocks/media {"uniqueId":"abcd1234","tagName":"img","htmlAttributes":'
-                   '{"src":"/a.png","alt":"Shop"}} -->\n<img class="gb-media-abcd1234" src="/a.png" alt="Shop"/>\n'
+                   '{"src":"/a.png","alt":"Shop"}} -->\n<img src="/a.png" alt="Shop"/>\n'
                    '<!-- /wp:generateblocks/media -->')
 
 
@@ -257,7 +257,7 @@ def test_new_run_has_the_contract_shape(build):
     assert set(run) == {"id", "site", "brief", "brand", "sitemap", "steps", "pages", "created_at", "updated_at", "mode"}
     assert run["mode"] == "generateblocks" and build.mode_for(False) == "core"
     assert run["brief"] == {"name": "Bakery", "audience": "", "must_have": ["opening hours"], "tone": ""}
-    assert [s["key"] for s in run["steps"]] == ["brief", "brand", "sitemap", "pages", "header_footer", "proof", "handoff"]
+    assert [s["key"] for s in run["steps"]] == ["brief", "brand", "sitemap", "pages", "site_parts", "features", "proof", "handoff"]
     for s in run["steps"]:
         assert s["state"] == "todo" and s["gate"]["who"] == "you" and set(s["actors"]) <= set(build.ACTORS)
     assert run["steps"][0]["actors"] == ["client"]

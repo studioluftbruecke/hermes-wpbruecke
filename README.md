@@ -89,11 +89,13 @@ the same version. With Hermes and Desktop on one computer, one install covers bo
 - The sidebar switch and position on the WPBrücke settings page are kept per Desktop, so a second
   computer starts with the defaults.
 
-**The WordPress connector** has the same version as the plugin (0.5.0). Where a site's connector
+**The WordPress connector** has the same version as the plugin and Desktop half (0.7.0). Keep all three
+on the same version (Hermes plugin, Desktop half, and connector on each site); `wp_doctor` reports a
+`versions:` line showing every side and flags any mismatch. Where a site's connector
 reads `not installed` or `v<x> · older than needed`, the WPBrücke page offers two buttons in
 **Settings → Connections**:
 
-1. **Download connector**: Desktop saves `wpbruecke-connector-0.5.0.zip` to your computer.
+1. **Download connector**: Desktop saves `wpbruecke-connector-0.7.0.zip` to your computer.
 2. **Install in WordPress**: opens the site's `wp-admin/plugin-install.php?tab=upload`. Choose the
    zip, **Install Now**, **Activate**. Over an older connector, WordPress asks to **Replace current
    with uploaded**.
@@ -138,7 +140,10 @@ Optional extras:
 - The connector: **Download connector** on the WPBrücke page (Install and update above), or
   `hermes wpbruecke connector-zip --out ~/Downloads`, then wp-admin → Plugins → Add New → **Upload
   Plugin** → **Activate**. Needed for the Read level, the drafter role, the Elementor pack (0.4.0 or
-  newer), the shop roles and the FluentCRM screen (0.5.0 or newer) and naming Beaver Builder, Bricks,
+  newer), the shop roles and the FluentCRM screen (0.5.0 or newer), site change sets, isolated
+  change-set previews, GeneratePress page-lane/site-lane routes, Open Graph tags and SMTP checks
+  (0.6.0 or newer), WooCommerce store change-set kinds, Fluent Forms / FluentBooking / Events / Legal
+  routes and skeleton guards (0.7.0 or newer), and naming Beaver Builder, Bricks,
   Oxygen and Breakdance pages.
 - The watcher: `hermes wpbruecke watch-setup` prints a script and the `hermes cron create` line for a
   no-agent job that reports only changes.
@@ -223,14 +228,16 @@ saved in the settings. WPBrücke itself talks to neither service.
 | **In chat** | `@wp:<site>/<post id>` adds a post to your message, and a draft card shows what Hermes wrote |
 | **Watchers** | `hermes wpbruecke tick` reads every site and prints only what changed: down, broken, back, slow, new update offers, items waiting. A clean tick prints nothing. See Watcher alerts below |
 | **Recurring drafts** | An automation you write in a site file ("every Monday a draft from my notes") may write drafts on that one site from a cron job named `wpbruecke:<site>:<automation id>`, and publish only with `publish: true` at the Publish level, and only the post that run created; every other unattended write is refused |
-| **Build run** (GeneratePress pack) | Brief, brand, sitemap, pages as GenerateBlocks (or core block) drafts, header and footer, proof, client handoff. Each step names who acts; every gate is your click |
+| **Build run** (GeneratePress pack) | Brief, optional reference capture, brand, sitemap, pages as GenerateBlocks 2 / Pro (or core block) drafts, optional blog, site parts (header, footer, menus, Elements, fonts, colours, typography, identity, reading, site general), features per pack, proof, client handoff. Each step names who acts; **Build gates** default to your click (`person`) and can be switched to `automatic` on the WPBrücke page only (auto-passes run checkpoints with desk notes; never bypasses Apply, publish, cards, or unattended blocks; build-run pages always stay drafts) |
+| **Site change sets** (`wp_changeset`) | Stages site-wide settings (`identity`, `reading`, `site_general`, `custom_css`, `menu`, plus 12 GeneratePress/GB Pro kinds) in the connector. Previewed in isolation on a signed link; nothing goes live until an administrator clicks **Apply** on WPBrücke Review, with snapshot **Undo** |
+| **Capture & compare** (`wp_proof`) | Captures a public URL at desktop, tablet and mobile widths behind `net_safety` (`reference_only` or `migrate_own`) and computes weighted structural compare scores against built pages. Works on any site even without the GeneratePress pack |
 | **Builder guard** | Names the page builder of each post and keeps the body of a builder page unchanged unless its pack is on. See Page builders and packs below |
 | **Elementor pack** | Texts, links and images of existing Elementor widgets, through a staged copy, a proof and an apply. See Page builders and packs below |
 | **WooCommerce pack** | Lists products, writes draft products in the site's design, and at the Publish level creates and changes live products with a read-back. See WooCommerce products below |
 | **FluentCRM pack** | Draft campaigns in the site's design, FluentCRM's preview as the proof, test emails to one saved address, and a schedule only where the site's admin allows it, with a card each time. See FluentCRM newsletters below |
 | **Write log** | One line per write WPBrücke does or refuses, per site. Hermes reads it to answer "what happened with X"; the site page shows it in a closed **Activity** section. See The write log below |
 | **Connector** (WordPress plugin) | Reader role (read-only, enforced by WordPress), drafter role, two shop roles with a publish guard on WooCommerce's product save, the FluentCRM screen and its routes, signed preview links so drafts can be screenshotted, the SEO description printed in the page head, update counts, the page builder of each post, Elementor routes (read, stage, save, apply), the review screen where your own click publishes, schedules or applies a staged copy |
-| **Tools** | `wp_doctor`, `wp_sites`, `wp_content`, `wp_draft`, `wp_desk`, `wp_proof`, `wp_seo`, `wp_build`, `wp_pack` (plugin packs: list, describe and run the ops a pack declares, through the plugin's own abilities on WordPress 6.9 or newer or a connector route; only on a site whose site file switches the pack on, inside the site's level, and with a card every time for ops that ask for one) |
+| **Tools** | `wp_doctor`, `wp_sites`, `wp_content`, `wp_draft`, `wp_desk`, `wp_proof`, `wp_seo`, `wp_build`, `wp_changeset`, `wp_pack` (plugin packs: list, describe and run the ops a pack declares, through the plugin's own abilities on WordPress 6.9 or newer or a connector route; only on a site whose site file switches the pack on, inside the site's level, and with a card every time for ops that ask for one) |
 
 ## Watcher alerts
 
@@ -316,20 +323,35 @@ When Hermes cannot make an Elementor edit, it says why:
 know (Kadence, Spectra, Otter, ...) is refused with the block names. Hermes either keeps them, or,
 after you agree, names them in `drop_blocks`.
 
-**Packs.** A pack teaches WPBrücke one theme, page builder or plugin. 0.5.0 has four: the
-GeneratePress pack (build runs as GenerateBlocks drafts, brand colours staged for your click), the
-Elementor pack, the WooCommerce pack and the FluentCRM pack. You switch a pack on per site in the site
-file (`packs: {generatepress: true}`, `elementor`, `woocommerce` or `fluentcrm`), or by asking Hermes.
-The site's Settings tab has a switch for the GeneratePress pack. Only known pack ids are accepted.
-When Hermes asks to switch one on, you get a card; a scheduled run cannot. `wp_doctor` lists each pack
-per site: detected or not, on or off, and what it still needs.
+**Packs.** A pack teaches WPBrücke one theme, page builder or plugin. 0.7.0 ships seven: the
+GeneratePress pack (full site build runs with GenerateBlocks 2 / Pro drafts, 26 presets, lossless
+edits, page layout meta, patterns, and 12 site-lane change-set kinds), the Elementor pack, the
+WooCommerce pack (simple and variable products, Germanized fields, vouchers/tickets, Publish-level
+terms, and 6 administrator-applied `wc_*` store change-set kinds), the FluentCRM pack (campaigns,
+double-opt-in signup forms, and card-gated list/tag creation), the Fluent Forms pack (single-step
+forms with GDPR consent, token styling, admin-saved recipients, and draft embeds), the FluentBooking
+pack (host-calendar-scoped availability schedules, event types, free slots, and calendar embeds), and
+the Events pack (The Events Calendar events, venues, organizers, and upcoming-events list block). You
+switch a pack on per site in the site file (`packs: {generatepress: true}`, `elementor`, `woocommerce`,
+`fluentcrm`, `fluentforms`, `fluentbooking`, or `events`), on the site's **Settings** tab (which
+renders a switch for every registered pack), or by asking Hermes. Only known pack ids are accepted.
+When Hermes asks to switch one on, you get a card; a scheduled run cannot. `wp_doctor` lists each
+pack per site: detected or not, on or off, and what it still needs.
 
-**Plugin packs run through `wp_pack`.** The WooCommerce and FluentCRM packs each declare a short list of
-ops. An op runs one ability of the plugin (WordPress 6.9 or newer has the Abilities API) or one
-connector route, and nothing else of the plugin: every other ability it offers is refused before any
-request, and `wp_doctor` lists those as "seen, not enabled". An op runs only on a site whose site file
-switches its pack on, only inside the site's level, never in a scheduled or one-shot run, and an op
-that sends something to people (a FluentCRM schedule) shows you a card every time.
+**Plugin packs run through `wp_pack`.** Each plugin pack declares a fixed list of ops. An op runs one
+ability of the plugin (WordPress 6.9 or newer has the Abilities API) or one connector route, and
+nothing else of the plugin: every other ability it offers is refused before any request, and
+`wp_doctor` lists those as "seen, not enabled". An op runs only on a site whose site file switches
+its pack on, only inside the site's level, never in a scheduled or one-shot run, and ops that send
+email or create live objects (`schedule-campaign`, `create-list`, `create-tag`, or two-step confirmed
+ops) show you a card every time.
+
+**Legal check & skeletons.** `wp_doctor` reports required legal pages, Real Cookie Banner / Complianz
+consent banner and blocker state, detected third-party processors, and remote Google Fonts without
+ever reading emails, passwords, keys, or IBANs. `wp_build action=legal_skeletons` creates draft legal
+page skeletons (`_wpbruecke_legal_skeleton=1`, `noindex,nofollow`, publish refused by both WPBrücke
+and WordPress) marked **Needs your legal text** until you paste your own legal text and click
+**My legal text is in** on WPBrücke Review.
 
 **Design tokens.** `wp_sites get` returns the site's colours, fonts and logo, read live from the
 theme: GeneratePress' global colours through the connector, Elementor's global colours and fonts
@@ -383,7 +405,7 @@ WPBrücke drafter, Author, Editor or a shop role; never an administrator).
 1. **In WordPress → Settings → WPBrücke FluentCRM** (an administrator only): pick the Hermes user under
    **Hermes user**, click **Show**. Until you save, the screen says "Not saved for this user yet" and
    Hermes does nothing in FluentCRM.
-2. Tick what Hermes may do. **View campaigns** and **Write draft campaigns** are ticked by default.
+2. Tick what Hermes can do. **View campaigns** and **Write draft campaigns** are ticked by default.
    - **Send test emails, to the address below**: type your own address under **Test email address**.
      Test copies go only there; an address Hermes names is ignored.
    - **Schedule and send campaigns**: leave it off unless you want Hermes to schedule sends. While it

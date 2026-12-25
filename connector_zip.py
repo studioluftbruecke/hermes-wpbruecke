@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-CONNECTOR_VERSION = "0.5.0"
+CONNECTOR_VERSION = "0.7.0"
 SLUG = "wpbruecke-connector"
 CONNECTOR_DIR = Path(__file__).resolve().parent / "connector"
 SOURCE = CONNECTOR_DIR / SLUG
@@ -27,6 +27,15 @@ def header_version(main_file: Path = MAIN_FILE) -> str | None:
     """The ``Version:`` line of the plugin header."""
     match = re.search(r"^[ \t/*#@]*Version:\s*(\S+)", main_file.read_text(encoding="utf-8"), re.MULTILINE)
     return match.group(1) if match else None
+
+
+def declared_modules(main_file: Path = MAIN_FILE) -> list[str]:
+    """The PHP module filenames declared in ``wpbruecke_connector_modules()``."""
+    text = main_file.read_text(encoding="utf-8")
+    match = re.search(r"function\s+wpbruecke_connector_modules\s*\(\s*\)\s*\{.*?return\s+array\s*\((.*?)\);", text, re.S)
+    if not match:
+        return []
+    return re.findall(r"'([A-Za-z0-9_./-]+\.php)'", match.group(1))
 
 
 def source_files(source: Path = SOURCE) -> list[Path]:
@@ -74,8 +83,12 @@ def build_zip(out: Path) -> dict:
     if version != CONNECTOR_VERSION:
         raise ValueError(f"plugin header Version {version!r} does not match CONNECTOR_VERSION {CONNECTOR_VERSION!r}")
     files = source_files()
+    file_rels = {f.relative_to(SOURCE).as_posix() for f in files}
     if MAIN_FILE.resolve() not in {f.resolve() for f in files}:
         raise ValueError("the main plugin file is missing")
+    missing_mods = [m for m in declared_modules() if f"includes/{m}" not in file_rels]
+    if missing_mods:
+        raise ValueError(f"declared connector module(s) missing under includes/: {', '.join(missing_mods)}")
 
     dirs: set[str] = {f"{SLUG}/"}
     for path in files:

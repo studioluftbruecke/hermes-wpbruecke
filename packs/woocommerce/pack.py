@@ -1,22 +1,24 @@
-"""The WooCommerce pack (v0.5 PK3): products through WooCommerce's abilities and the connector's draft route.
+"""The WooCommerce pack (v0.5 PK3 + v0.7 Track S): products, variable drafts, variations, Publish-only
+terms (D63), Germanized product fields (R8), shop page block helpers, and digital voucher / workshop
+ticket recipes.
 
-Levels follow the site's WordPress role (the role is the lock, D26 a, D27 a):
+Levels follow the site's WordPress role (the role is the lock, D26 a, D27 a, A64):
 
-- Read: ``products-query`` (ability ``woocommerce/products-query``; WooCommerce asks ``read_private_products``).
-- Drafts: ``draft-product`` creates a draft product or edits a draft one through the connector's
-  ``POST wpbruecke/v1/shop/product`` (WooCommerce's own create asks ``publish_products``, so a drafts-only
-  role cannot create through the abilities, P27). The connector forces the status to draft, and its
-  publish guard keeps the role from publishing through ``wc/v3`` (P41).
-- Publish: ``create-product`` and ``update-product`` (abilities ``product-create``, ``product-update``) change
-  live products directly, then read the product back and report its status and the fields that changed.
-- ``prove-product`` renders the product page in a real browser at the site's widths: a draft through the
-  connector's signed preview link, a live product at its permalink.
+- Read: ``products-query`` (ability ``woocommerce/products-query``), ``prove-product``, ``shop-page``.
+- Drafts: ``draft-product`` (simple or variable with per-product attributes + Germanized fields),
+  ``save-variation`` (under caller's draft variable parent), ``product-germanized`` (works at both
+  Drafts and Publish levels, R8), ``draft-voucher`` and ``draft-ticket`` (virtual draft recipes).
+- Publish: ``create-product`` and ``update-product`` (abilities ``product-create``, ``product-update``,
+  bridging Germanized fields through ``POST shop/product`` with ``allow_live=True``), and
+  ``manage-terms`` (``POST shop/terms``, ``manage_product_terms``, D63 — refused at Drafts level).
 
-No order, customer or delete op (D26 a). Descriptions can come as words (``body``) that ``design.py`` lays
-out in the site's design (D34).
+No order, customer or delete op (D26 a). Store settings, shipping zones, offline payment text,
+tax display, withdrawal options and coupons live in ``packs/woocommerce/kinds.py`` (change-sets,
+applied by an admin with ``manage_woocommerce``).
 """
 from __future__ import annotations
 
+import html
 import re
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -29,14 +31,39 @@ ID = "woocommerce"
 LABEL = "WooCommerce"
 NEEDS_CONNECTOR = "0.5.0"
 QUERY = "woocommerce/products-query"
-SCOPE = ("The WooCommerce pack lists products, writes draft products (name, description, prices, categories, "
-         "featured image), and at the Publish level creates and updates live products with a read-back; it never "
-         "reads or changes orders or customers and never deletes a product.")
+SCOPE = ("The WooCommerce pack lists products, writes simple and variable draft products (with per-product "
+         "attributes, variations, Germanized fields, and voucher/ticket recipes), preserves WooCommerce shop "
+         "page blocks, and at the Publish level manages product terms and creates/updates live products with "
+         "a read-back; it never reads or changes orders or customers and never deletes a product.")
 SCREEN = ("The site's admin gives the Hermes user the role WPBrücke shop drafter or WPBrücke shop publisher in "
           "wp-admin > Users, then the person confirms the level again on the WPBrücke page.")
 READ_BACK_FIELDS = ("name", "status", "regular_price", "sale_price", "sku", "stock_status")
 # product-update accepts these only together with product_type_alias (its input schema's oneOf, measured)
 TYPED_FIELDS = ("regular_price", "sale_price", "manage_stock", "stock_quantity", "stock_status")
+GERMANIZED_FIELDS = (
+    "delivery_time", "unit", "unit_base", "unit_product", "unit_price_regular", "unit_price_sale",
+    "unit_price_auto", "sale_price_label", "price_label", "sale_price_regular_label", "mini_desc",
+    "service", "free_shipping", "differential_taxation", "used_good", "defective_copy", "gtin", "mpn",
+)
+
+SHOP_PAGE_SPECS: dict[str, dict[str, Any]] = {
+    "cart": {
+        "markers": ("wp:woocommerce/cart", "[woocommerce_cart]"),
+        "default": '<!-- wp:woocommerce/cart --><div class="wp-block-woocommerce-cart"></div><!-- /wp:woocommerce/cart -->',
+    },
+    "checkout": {
+        "markers": ("wp:woocommerce/checkout", "[woocommerce_checkout]"),
+        "default": '<!-- wp:woocommerce/checkout --><div class="wp-block-woocommerce-checkout"></div><!-- /wp:woocommerce/checkout -->',
+    },
+    "my_account": {
+        "markers": ("[woocommerce_my_account]",),
+        "default": "<!-- wp:shortcode -->[woocommerce_my_account]<!-- /wp:shortcode -->",
+    },
+    "shop": {
+        "markers": ("wp:woocommerce/product-collection", "wp:woocommerce/all-products", "[products"),
+        "default": '<!-- wp:woocommerce/product-collection --><div class="wp-block-woocommerce-product-collection"></div><!-- /wp:woocommerce/product-collection -->',
+    },
+}
 
 
 def type_alias(row: dict) -> Optional[str]:
@@ -92,6 +119,12 @@ def _connector_version(rt, site: dict) -> Optional[str]:
     if not (facts.get("connector") or facts.get("connector_ns")):
         return None
     return str((facts.get("connector") or {}).get("version") or "") or "unknown"
+
+
+def _can_publish_products(rt, site: dict) -> bool:
+    facts = rt.site_facts(site) or {}
+    caps = facts.get("caps") or {}
+    return bool(caps.get("publish_products"))
 
 
 def _product_id(value: Any) -> Optional[int]:
@@ -189,9 +222,7 @@ def _read(rt, site: dict, product_id: int) -> "tuple[Optional[dict], Optional[di
 
 def read_back(rt, site: dict, product_id: int, sent: Optional[dict] = None, before: Optional[dict] = None) -> dict:
     """The product as WooCommerce answers it now (``products-query`` with its id), plus its description and
-    short description (``wp/v2/product``, edit context). With ``sent``, every sent field the read-back can
-    see is compared (``compare``): a field WooCommerce dropped is never silent. ``ok`` says the read-back
-    ran; with ``before``, ``changed`` lists the fields whose value moved."""
+    short description (``wp/v2/product``, edit context)."""
     row, err = _read(rt, site, product_id)
     if err:
         return err
@@ -220,6 +251,21 @@ def _snapshot(rt, site: dict, product_id: int) -> Optional[dict]:
     return {**row, "product_type_alias": type_alias(row), **texts}
 
 
+def _apply_germanized_via_route(rt, site: dict, product_id: int, gzd: dict, allow_live: bool = True) -> dict:
+    """Bridge Germanized fields through POST wpbruecke/v1/shop/product so Publish and Drafts work identically (R8)."""
+    client = rt.client(site)
+    payload: dict[str, Any] = {"id": int(product_id), "germanized": dict(gzd)}
+    if allow_live:
+        payload["allow_live"] = True
+    try:
+        resp = client.request("POST", "/wp-json/wpbruecke/v1/shop/product", body=payload)
+    except WPError as e:
+        code = {401: "route_forbidden", 403: "route_forbidden", 404: "route_not_found",
+                400: "route_invalid_input"}.get(e.status, "route_failed" if e.status else e.kind)
+        return _refused(code, e.message, sent=e.status != 0, wp_code=e.code or None)
+    return {"ok": True, "result": resp.json(), "sent": True, "method": "POST"}
+
+
 # --- op runs (OpSpec.run; send is the op's one ability or route call) -----------------------------
 
 ROUTE_MESSAGES = {
@@ -228,11 +274,26 @@ ROUTE_MESSAGES = {
     "wpbruecke_cannot_edit_product": ("WordPress does not let this site's Hermes user edit product {id} (another "
                                       "user's product, or a published one). Nothing changed."),
     "wpbruecke_no_woocommerce": "WooCommerce is not active on this site. Nothing changed.",
+    "wpbruecke_no_germanized": "WooCommerce Germanized is not active on this site. Nothing changed.",
+    "wpbruecke_terms_publish_only": ("A category shows on the live shop at once; product categories, tags and "
+                                     "global attributes can only be managed at the Publish level."),
+    "wpbruecke_cannot_manage_terms": ("A category shows on the live shop at once; global attributes require "
+                                      "the Publish level. Use per-product attributes on drafts."),
 }
 
 
+def _translate_route_error(out: dict, version: str, item_id: Any = None) -> dict:
+    wp_code = out.get("wp_code") or ""
+    if wp_code == "rest_no_route":
+        out["message"] = (f"The site's WPBrücke connector ({version}) has no shop route for this op; "
+                          f"needs connector {NEEDS_CONNECTOR} or newer. Nothing changed.")
+    elif wp_code in ROUTE_MESSAGES:
+        out["message"] = ROUTE_MESSAGES[wp_code].format(id=item_id)
+    return out
+
+
 def draft_product(rt, site: dict, data: dict, send) -> dict:
-    """POST wpbruecke/v1/shop/product: a new draft product, or an edit of a draft one (``id``)."""
+    """POST wpbruecke/v1/shop/product: create or edit a simple or variable draft product (+ Germanized)."""
     version = _connector_version(rt, site)
     if version is None:
         return _refused("route_not_found", f"draft-product goes through the WPBrücke connector {NEEDS_CONNECTOR} or "
@@ -245,16 +306,11 @@ def draft_product(rt, site: dict, data: dict, send) -> dict:
     before = _texts(rt, site, data["id"]) if "id" in data else None
     out = send(data)
     if not out.get("ok"):
-        wp_code = out.get("wp_code") or ""
-        if wp_code == "rest_no_route":
-            out["message"] = (f"The site's WPBrücke connector ({version}) has no shop route; draft-product needs "
-                              f"connector {NEEDS_CONNECTOR} or newer. Nothing changed.")
-        elif wp_code in ROUTE_MESSAGES:
-            out["message"] = ROUTE_MESSAGES[wp_code].format(id=data.get("id"))
-        return out
+        return _translate_route_error(out, version, data.get("id"))
     result = dict(out.get("result") or {})
-    # The route answers the saved product; name and description are read back as WordPress stored them.
-    current = {k: result[k] for k in ("name", "regular_price", "sale_price", "category_ids", "image_id") if k in result}
+    compare_keys = ("name", "type", "regular_price", "sale_price", "sku", "virtual", "downloadable",
+                    "manage_stock", "stock_quantity", "stock_status", "category_ids", "tag_ids", "image_id")
+    current = {k: result[k] for k in compare_keys if k in result}
     if _product_id(result.get("id")):
         current.update({k: v for k, v in _texts(rt, site, result["id"]).items() if v is not None})
     back = {"status": result.get("status"), "draft": result.get("status") == "draft",
@@ -267,8 +323,215 @@ def draft_product(rt, site: dict, data: dict, send) -> dict:
     return out
 
 
+def save_variation(rt, site: dict, data: dict, send) -> dict:
+    """POST wpbruecke/v1/shop/variations: create/update variations under caller's draft (or publisher's) variable product."""
+    version = _connector_version(rt, site)
+    if version is None:
+        return _refused("route_not_found", f"save-variation needs WPBrücke connector {NEEDS_CONNECTOR} or newer. "
+                        "Nothing was sent.")
+    pid = _product_id(data.get("parent_id"))
+    if pid is None:
+        return _refused("route_invalid_input", "save-variation needs parent_id (a positive variable product id). Nothing was sent.")
+    out = send(data)
+    if not out.get("ok"):
+        return _translate_route_error(out, version, pid)
+    return out
+
+
+def manage_terms(rt, site: dict, data: dict, send) -> dict:
+    """POST wpbruecke/v1/shop/terms: Publish-level-only management of product categories, tags and global attributes (D63)."""
+    version = _connector_version(rt, site)
+    if version is None:
+        return _refused("route_not_found", f"manage-terms needs WPBrücke connector {NEEDS_CONNECTOR} or newer. "
+                        "Nothing was sent.")
+    out = send(data)
+    if not out.get("ok"):
+        return _translate_route_error(out, version, data.get("id"))
+    return out
+
+
+def product_germanized(rt, site: dict, data: dict, send) -> dict:
+    """POST wpbruecke/v1/shop/product: write Germanized fields via wc_gzd_get_product() at Drafts or Publish level (R8)."""
+    version = _connector_version(rt, site)
+    if version is None:
+        return _refused("route_not_found", f"product-germanized needs WPBrücke connector {NEEDS_CONNECTOR} or newer. "
+                        "Nothing was sent.")
+    pid = _product_id(data.get("id"))
+    if pid is None:
+        return _refused("route_invalid_input", "product-germanized needs id (the product's id). Nothing was sent.")
+    gzd: dict[str, Any] = {}
+    if isinstance(data.get("germanized"), dict):
+        gzd.update(data["germanized"])
+    for fk in GERMANIZED_FIELDS:
+        if fk in data and data[fk] is not None:
+            gzd[fk] = data[fk]
+    if not gzd:
+        return _refused("route_invalid_input", "product-germanized needs at least one Germanized field. Nothing was sent.")
+    payload: dict[str, Any] = {"id": pid, "germanized": gzd}
+    if "allow_live" in data:
+        payload["allow_live"] = bool(data["allow_live"])
+    elif _can_publish_products(rt, site):
+        payload["allow_live"] = True
+    out = send(payload)
+    if not out.get("ok"):
+        return _translate_route_error(out, version, pid)
+    return out
+
+
+def shop_page(rt, site: dict, data: dict, send) -> dict:
+    """Build or wrap WooCommerce Cart, Checkout, My Account or Shop page markup while preserving required blocks."""
+    del rt, site, send
+    kind = str(data.get("page_kind") or "").strip().lower()
+    spec = SHOP_PAGE_SPECS.get(kind)
+    if not spec:
+        return _refused("route_invalid_input",
+                        f"page_kind must be one of {', '.join(sorted(SHOP_PAGE_SPECS))}. Nothing was changed.")
+    existing = str(data.get("existing_content") or "").strip()
+    intro = str(data.get("intro_html") or "").strip()
+    outro = str(data.get("outro_html") or "").strip()
+    markers: tuple[str, ...] = spec["markers"]
+    preserved = bool(existing and any(m in existing for m in markers))
+    core = existing if preserved else spec["default"]
+    parts = [p for p in (intro, core, outro) if p]
+    markup = "\n\n".join(parts)
+    intact = any(m in markup for m in markers)
+    return {
+        "ok": True,
+        "sent": False,
+        "result": {
+            "page_kind": kind,
+            "markup": markup,
+            "blocks_intact": intact,
+            "preserved_existing": preserved,
+            "markers": list(markers),
+        },
+    }
+
+
+def draft_voucher(rt, site: dict, data: dict, send) -> dict:
+    """Recipe (S-9): draft a virtual digital gift voucher (simple or variable denominations)."""
+    version = _connector_version(rt, site)
+    if version is None:
+        return _refused("route_not_found", f"draft-voucher needs WPBrücke connector {NEEDS_CONNECTOR} or newer. "
+                        "Nothing was sent.")
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return _refused("route_invalid_input", "draft-voucher needs name. Nothing was sent.")
+    amounts = [str(a).strip() for a in (data.get("amounts") or []) if str(a).strip()]
+    regular_price = str(data.get("regular_price") or "").strip()
+    if not amounts and not regular_price:
+        return _refused("route_invalid_input", "draft-voucher needs regular_price or amounts. Nothing was sent.")
+
+    desc = str(data.get("description") or "").strip()
+    if not desc:
+        lines = [f"<p>Digital gift voucher: {html.escape(name)}.</p>"]
+        if data.get("redeemable_for"):
+            lines.append(f"<p><strong>Redeemable for:</strong> {html.escape(str(data['redeemable_for']))}</p>")
+        if data.get("validity"):
+            lines.append(f"<p><strong>Validity:</strong> {html.escape(str(data['validity']))}</p>")
+        desc = "\n".join(lines)
+
+    base_payload: dict[str, Any] = {
+        "name": name,
+        "description": desc,
+    }
+    for opt_k in ("short_description", "sku", "category_ids", "image_id", "germanized"):
+        if opt_k in data and data[opt_k] is not None:
+            base_payload[opt_k] = data[opt_k]
+
+    if amounts:
+        attr_name = str(data.get("attribute_name") or "Value").strip() or "Value"
+        base_payload["type"] = "variable"
+        base_payload["attributes"] = [
+            {"name": attr_name, "options": amounts, "visible": True, "variation": True},
+        ]
+        out = send(base_payload)
+        if not out.get("ok"):
+            return _translate_route_error(out, version)
+        res = dict(out.get("result") or {})
+        pid = _product_id(res.get("id"))
+        if not pid:
+            return _refused("route_failed", "Connector did not return a product id for voucher draft.", sent=True)
+        var_items = [
+            {"attributes": {attr_name: amt}, "regular_price": amt, "virtual": True}
+            for amt in amounts
+        ]
+        try:
+            vresp = rt.client(site).request(
+                "POST", "/wp-json/wpbruecke/v1/shop/variations",
+                body={"parent_id": pid, "variations": var_items},
+            )
+        except WPError as e:
+            code = {401: "route_forbidden", 403: "route_forbidden", 404: "route_not_found",
+                    400: "route_invalid_input"}.get(e.status, "route_failed" if e.status else e.kind)
+            return _refused(code, e.message, sent=True, wp_code=e.code or None, product_id=pid)
+        vdata = vresp.json() or {}
+        res["virtual"] = True
+        res["variations"] = vdata.get("variations") or []
+        res["variations_count"] = int(vdata.get("count") or len(res["variations"]))
+        out["result"] = res
+        return out
+
+    base_payload["type"] = "simple"
+    base_payload["virtual"] = True
+    base_payload["regular_price"] = regular_price
+    out = send(base_payload)
+    if not out.get("ok"):
+        return _translate_route_error(out, version)
+    return out
+
+
+def draft_ticket(rt, site: dict, data: dict, send) -> dict:
+    """Recipe (S-9): draft a virtual workshop ticket product with seat stock and optional event link."""
+    version = _connector_version(rt, site)
+    if version is None:
+        return _refused("route_not_found", f"draft-ticket needs WPBrücke connector {NEEDS_CONNECTOR} or newer. "
+                        "Nothing was sent.")
+    name = str(data.get("name") or "").strip()
+    regular_price = str(data.get("regular_price") or "").strip()
+    if not name or not regular_price:
+        return _refused("route_invalid_input", "draft-ticket needs name and regular_price. Nothing was sent.")
+    seats = data.get("seats")
+    if seats is not None and (isinstance(seats, bool) or int(seats) < 1):
+        return _refused("route_invalid_input", "seats must be a positive integer. Nothing was sent.")
+
+    desc = str(data.get("description") or "").strip()
+    if not desc:
+        lines = [f"<p>Workshop ticket: {html.escape(name)}.</p>"]
+        if data.get("event_date"):
+            lines.append(f"<p><strong>Date:</strong> {html.escape(str(data['event_date']))}</p>")
+        if data.get("location"):
+            lines.append(f"<p><strong>Location:</strong> {html.escape(str(data['location']))}</p>")
+        if seats is not None:
+            lines.append(f"<p><strong>Available seats:</strong> {int(seats)}</p>")
+        if data.get("event_url"):
+            eu = html.escape(str(data["event_url"]), quote=True)
+            lines.append(f'<p><a href="{eu}">Event details</a></p>')
+        desc = "\n".join(lines)
+
+    payload: dict[str, Any] = {
+        "type": "simple",
+        "name": name,
+        "regular_price": regular_price,
+        "virtual": True,
+        "description": desc,
+    }
+    if seats is not None:
+        payload["manage_stock"] = True
+        payload["stock_quantity"] = int(seats)
+    for opt_k in ("short_description", "sku", "category_ids", "image_id", "germanized"):
+        if opt_k in data and data[opt_k] is not None:
+            payload[opt_k] = data[opt_k]
+    out = send(payload)
+    if not out.get("ok"):
+        return _translate_route_error(out, version)
+    return out
+
+
 def create_product(rt, site: dict, data: dict, send) -> dict:
-    """woocommerce/product-create, then the product read back (status and the fields as sent)."""
+    """woocommerce/product-create, then Germanized bridge (if given) and read back."""
+    data = dict(data)
+    gzd = data.pop("germanized", None)
     data, used, bad = _with_design(rt, site, data)
     if bad:
         return bad
@@ -279,6 +542,11 @@ def create_product(rt, site: dict, data: dict, send) -> dict:
     pid = _product_id(product.get("id"))
     result: dict = {"id": pid, "name": product.get("name"), "status": product.get("status"),
                     "permalink": product.get("permalink"), "product": product}
+    if pid and isinstance(gzd, dict) and gzd:
+        gzd_out = _apply_germanized_via_route(rt, site, pid, gzd, allow_live=True)
+        if not gzd_out.get("ok"):
+            return gzd_out
+        result["germanized"] = (gzd_out.get("result") or {}).get("germanized")
     if pid:
         back = read_back(rt, site, pid, sent=data)
         result["read_back"] = back
@@ -293,31 +561,47 @@ def create_product(rt, site: dict, data: dict, send) -> dict:
 
 
 def update_product(rt, site: dict, data: dict, send) -> dict:
-    """woocommerce/product-update on a product (live ones included: Publish level only, D27 a), with the
-    product read before and after: ``changed`` lists the fields that moved."""
+    """woocommerce/product-update on a product (live ones included: Publish level only, D27 a), with optional
+    Germanized fields bridged through POST shop/product (allow_live=True) and read back."""
+    data = dict(data)
     pid = _product_id(data.get("id"))
     if pid is None:
         return _refused("ability_invalid_input", "update-product needs id, the product's id. Nothing was sent.")
+    gzd = data.pop("germanized", None)
     data, used, bad = _with_design(rt, site, data)
     if bad:
         return bad
     before = _snapshot(rt, site, pid)
-    if any(k in data for k in TYPED_FIELDS) and not data.get("product_type_alias"):
-        alias = (before or {}).get("product_type_alias")
-        if not alias:
-            return _refused("ability_invalid_input", "WooCommerce changes prices and stock only together with the "
-                            "product's type (product_type_alias: physical, virtual, digital, affiliate or grouped), "
-                            f"and product {pid} could not be read to find it. Pass it. Nothing was sent.")
-        data["product_type_alias"] = alias
-    out = send(data)
-    if not out.get("ok"):
-        return out
-    product = (out.get("result") or {}).get("product") or {}
+    has_wc_changes = any(k != "id" for k in data)
+    if has_wc_changes:
+        if any(k in data for k in TYPED_FIELDS) and not data.get("product_type_alias"):
+            alias = (before or {}).get("product_type_alias")
+            if not alias:
+                return _refused("ability_invalid_input", "WooCommerce changes prices and stock only together with the "
+                                "product's type (product_type_alias: physical, virtual, digital, affiliate or grouped), "
+                                f"and product {pid} could not be read to find it. Pass it. Nothing was sent.")
+            data["product_type_alias"] = alias
+        out = send(data)
+        if not out.get("ok"):
+            return out
+        product = (out.get("result") or {}).get("product") or {}
+    else:
+        out = {"ok": True, "sent": False}
+        product = {}
+    gzd_result = None
+    if isinstance(gzd, dict) and gzd:
+        gzd_out = _apply_germanized_via_route(rt, site, pid, gzd, allow_live=True)
+        if not gzd_out.get("ok"):
+            return gzd_out
+        gzd_result = (gzd_out.get("result") or {}).get("germanized")
+        out["sent"] = True
     back = read_back(rt, site, pid, sent={k: v for k, v in data.items() if k not in ("id", "product_type_alias")},
                      before=before)
     result: dict = {"id": pid, "name": product.get("name") or (back.get("fields") or {}).get("name"),
                     "status": back.get("status") or product.get("status"), "permalink": product.get("permalink"),
                     "read_back": back, "product": product}
+    if gzd_result is not None:
+        result["germanized"] = gzd_result
     if before is None:
         back["changed_note"] = "the product could not be read before the update, so changed is unknown"
     if used is not None:
@@ -367,17 +651,148 @@ def prove_product(rt, site: dict, data: dict, send) -> dict:
 # --- the pack ---------------------------------------------------------------------------------------
 
 _PRICE = {"type": "string", "description": "decimal, e.g. 19.90; empty clears it"}
+_GZD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "delivery_time": {"type": "string", "description": "Germanized delivery time term slug, e.g. 2-3-days"},
+        "unit": {"type": "string", "description": "Germanized unit slug, e.g. ml, g, kg, piece"},
+        "unit_base": _PRICE,
+        "unit_product": _PRICE,
+        "unit_price_regular": _PRICE,
+        "unit_price_sale": _PRICE,
+        "unit_price_auto": {"type": "boolean"},
+        "sale_price_label": {"type": "string"},
+        "price_label": {"type": "string", "description": "alias for sale_price_label"},
+        "sale_price_regular_label": {"type": "string"},
+        "mini_desc": {"type": "string"},
+        "service": {"type": "boolean"},
+        "free_shipping": {"type": "boolean"},
+        "differential_taxation": {"type": "boolean"},
+        "used_good": {"type": "boolean"},
+        "defective_copy": {"type": "boolean"},
+        "gtin": {"type": "string"},
+        "mpn": {"type": "string"},
+    },
+}
+_ATTR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "string"}},
+        "visible": {"type": "boolean"},
+        "variation": {"type": "boolean"},
+        "position": {"type": "integer", "minimum": 0},
+        "is_taxonomy": {"type": "boolean"},
+        "id": {"type": "integer", "minimum": 0},
+    },
+    "required": ["name", "options"],
+}
 DRAFT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "id": {"type": "integer", "minimum": 1, "description": "edit this draft product; without it a new draft"},
+        "type": {"type": "string", "enum": ["simple", "variable"], "description": "simple (default) or variable"},
         "name": {"type": "string", "description": "the product's name (needed for a new product)"},
         "body": design.SCHEMA,
         "description": {"type": "string", "description": "HTML; WordPress filters what the user may not post"},
         "short_description": {"type": "string"},
         "regular_price": _PRICE, "sale_price": _PRICE,
+        "sku": {"type": "string"},
+        "virtual": {"type": "boolean"},
+        "downloadable": {"type": "boolean"},
+        "manage_stock": {"type": "boolean"},
+        "stock_quantity": {"type": "integer", "minimum": 0},
+        "stock_status": {"type": "string", "enum": ["instock", "outofstock", "onbackorder"]},
         "category_ids": {"type": "array", "items": {"type": "integer"}, "description": "product category ids"},
+        "tag_ids": {"type": "array", "items": {"type": "integer"}, "description": "product tag ids"},
         "image_id": {"type": "integer", "minimum": 0, "description": "featured image: a media id (0 removes it)"},
+        "attributes": {"type": "array", "items": _ATTR_SCHEMA,
+                       "description": "per-product attributes on drafts (global pa_* requires Publish level)"},
+        "default_attributes": {"type": "object"},
+        "germanized": _GZD_SCHEMA,
+    },
+}
+VARIATION_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["parent_id"],
+    "properties": {
+        "parent_id": {"type": "integer", "minimum": 1},
+        "variations": {"type": "array", "items": {"type": "object"}},
+        "id": {"type": "integer", "minimum": 1},
+        "attributes": {"type": "object"},
+        "regular_price": _PRICE, "sale_price": _PRICE,
+        "sku": {"type": "string"}, "description": {"type": "string"},
+        "virtual": {"type": "boolean"}, "downloadable": {"type": "boolean"},
+        "manage_stock": {"type": "boolean"}, "stock_quantity": {"type": "integer", "minimum": 0},
+        "stock_status": {"type": "string", "enum": ["instock", "outofstock", "onbackorder"]},
+        "image_id": {"type": "integer", "minimum": 0},
+        "status": {"type": "string", "enum": ["publish", "private"]},
+        "germanized": _GZD_SCHEMA,
+    },
+}
+TERMS_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "taxonomy": {"type": "string",
+                     "description": "product_cat, product_tag, product_attribute, product_delivery_time, product_unit, product_price_label or pa_*"},
+        "id": {"type": "integer", "minimum": 1},
+        "name": {"type": "string"},
+        "slug": {"type": "string"},
+        "description": {"type": "string"},
+        "parent": {"type": "integer", "minimum": 0},
+        "terms": {"type": "array", "items": {"type": "string"}},
+    },
+}
+GERMANIZED_OP_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["id"],
+    "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "allow_live": {"type": "boolean"},
+        "germanized": _GZD_SCHEMA,
+        **_GZD_SCHEMA["properties"],
+    },
+}
+SHOP_PAGE_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["page_kind"],
+    "properties": {
+        "page_kind": {"type": "string", "enum": sorted(SHOP_PAGE_SPECS)},
+        "existing_content": {"type": "string"},
+        "intro_html": {"type": "string"},
+        "outro_html": {"type": "string"},
+    },
+}
+VOUCHER_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["name"],
+    "properties": {
+        "name": {"type": "string"},
+        "regular_price": _PRICE,
+        "amounts": {"type": "array", "items": {"type": "string"}},
+        "attribute_name": {"type": "string"},
+        "validity": {"type": "string"},
+        "redeemable_for": {"type": "string"},
+        "description": {"type": "string"},
+        "short_description": {"type": "string"},
+        "sku": {"type": "string"},
+        "category_ids": {"type": "array", "items": {"type": "integer"}},
+        "image_id": {"type": "integer", "minimum": 0},
+        "germanized": _GZD_SCHEMA,
+    },
+}
+TICKET_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["name", "regular_price"],
+    "properties": {
+        "name": {"type": "string"},
+        "regular_price": _PRICE,
+        "seats": {"type": "integer", "minimum": 1},
+        "event_date": {"type": "string"},
+        "location": {"type": "string"},
+        "event_url": {"type": "string"},
+        "description": {"type": "string"},
+        "short_description": {"type": "string"},
+        "sku": {"type": "string"},
+        "category_ids": {"type": "array", "items": {"type": "integer"}},
+        "image_id": {"type": "integer", "minimum": 0},
+        "germanized": _GZD_SCHEMA,
     },
 }
 PROVE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["id"],
@@ -390,19 +805,47 @@ OPS = {
     "draft-product": OpSpec(
         route="shop/product", level="drafts", method="POST", permission="edit_products", input_schema=DRAFT_SCHEMA,
         run=draft_product,
-        description=("Create a draft product, or edit a draft one (id), through the WPBrücke connector: name, "
-                     "description (or body: words laid out in the site's design), short description, prices, "
-                     "category ids, featured image id. Always saved as a draft; never publishes.")),
+        description=("Create or edit a simple or variable draft product through the WPBrücke connector: name, "
+                     "description (or body), prices, per-product attributes, Germanized fields, categories, "
+                     "featured image. Always saved as a draft; never publishes.")),
+    "save-variation": OpSpec(
+        route="shop/variations", level="drafts", method="POST", permission="edit_products",
+        input_schema=VARIATION_SCHEMA, run=save_variation,
+        description=("Create or update one or more variations under a draft variable product (or any editable "
+                     "variable product at Publish level), including per-variation prices, SKU and Germanized fields.")),
+    "manage-terms": OpSpec(
+        route="shop/terms", level="publish", method="POST", permission="manage_product_terms",
+        input_schema=TERMS_SCHEMA, run=manage_terms,
+        description=("Publish level only (D63): create or update product categories, tags, global attributes (pa_*) "
+                     "and Germanized taxonomy terms. Refused at Drafts level because terms show live at once.")),
+    "product-germanized": OpSpec(
+        route="shop/product", level="drafts", method="POST", permission="edit_products",
+        input_schema=GERMANIZED_OP_SCHEMA, run=product_germanized,
+        description=("Set WooCommerce Germanized product fields (delivery_time, unit, unit_base, unit_product, "
+                     "unit_price_regular, unit_price_sale, price_label, mini_desc) through wc_gzd_get_product(). "
+                     "Works at both Drafts and Publish levels (R8).")),
+    "shop-page": OpSpec(
+        route="info", level="read", method="GET", input_schema=SHOP_PAGE_SCHEMA, run=shop_page,
+        description=("Prepare Cart, Checkout, My Account or Shop page markup with intro/outro copy while "
+                     "strictly keeping the WooCommerce Cart/Checkout/My Account/product-collection blocks intact.")),
+    "draft-voucher": OpSpec(
+        route="shop/product", level="drafts", method="POST", permission="edit_products",
+        input_schema=VOUCHER_SCHEMA, run=draft_voucher,
+        description=("Recipe: create a virtual digital gift voucher draft (simple with regular_price, or "
+                     "variable with multiple amounts as variations).")),
+    "draft-ticket": OpSpec(
+        route="shop/product", level="drafts", method="POST", permission="edit_products",
+        input_schema=TICKET_SCHEMA, run=draft_ticket,
+        description=("Recipe: create a virtual workshop ticket draft with seat stock and optional link to an event.")),
     "create-product": OpSpec(
         ability="woocommerce/product-create", level="publish", permission="publish_products", run=create_product,
-        description=("Publish level: create a product through WooCommerce (status publish makes it live), then read "
-                     "it back. body (words in the site's design) may replace description.")),
+        description=("Publish level: create a product through WooCommerce (status publish makes it live), optional "
+                     "Germanized fields via shop/product, then read it back. body may replace description.")),
     "update-product": OpSpec(
         ability="woocommerce/product-update", level="publish", permission="edit_published_products",
         run=update_product,
-        description=("Publish level: change a product, a live one included, through WooCommerce (id plus the fields "
-                     "to change; for prices and stock WPBrücke adds the product's product_type_alias), then read it "
-                     "back: status and the fields that changed.")),
+        description=("Publish level: change a product, a live one included, through WooCommerce (plus optional "
+                     "Germanized fields), then read it back: status and the fields that changed.")),
     "prove-product": OpSpec(
         route="preview-link", level="read", method="POST", input_schema=PROVE_SCHEMA, run=prove_product,
         description=("Render the product page in a real browser at the site's proof widths and check it: a draft "

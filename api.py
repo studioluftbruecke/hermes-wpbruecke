@@ -70,6 +70,7 @@ def _site_row(rt: Runtime, site: dict, desk: Desk) -> dict:
     from .sites import cockpit_url
     row["cockpit_url"] = cockpit_url(site)
     row["health"] = health_mod.for_site(rt, site["id"])
+    row["build_gates"] = (site.get("build") or {}).get("gates") or "person"
     return row
 
 
@@ -125,6 +126,7 @@ def overview(rt: Runtime) -> "tuple[int, dict]":
 
 
 def site_detail(rt: Runtime, site_id: str) -> "tuple[int, dict]":
+    from . import packs as packs_mod
     from . import yamlish
     from .sites import HEADER
     try:
@@ -134,9 +136,23 @@ def site_detail(rt: Runtime, site_id: str) -> "tuple[int, dict]":
     facts = rt.site_facts(site)
     ev = rt.features(site, facts)
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
+    pstatus = packs_mod.status(site, facts)
+    pack_specs = [
+        {
+            "id": pid,
+            "label": packs_mod.REGISTRY[pid].label,
+            "kind": packs_mod.REGISTRY[pid].kind,
+            "scope": packs_mod.REGISTRY[pid].scope,
+            "detected": bool((pstatus.get(pid) or {}).get("detected")),
+            "on": bool((pstatus.get(pid) or {}).get("on")),
+            "needs": (pstatus.get(pid) or {}).get("needs"),
+        }
+        for pid in packs_mod.ids()
+    ]
     return 200, {"ok": True, "site": site, "facts": public, "rights": features_mod.rights_words(facts),
                  "available": [f["feature"] for f in ev["available"]], "not_available": ev["unavailable"],
-                 "versions": rt.sites.versions(site_id), "yaml": yamlish.dump(site, HEADER), "settings_url": SETTINGS_URL}
+                 "versions": rt.sites.versions(site_id), "yaml": yamlish.dump(site, HEADER),
+                 "settings_url": SETTINGS_URL, "pack_specs": pack_specs}
 
 
 def _site_create(rt: Runtime, body: dict) -> "tuple[int, dict]":
@@ -157,7 +173,7 @@ def _site_patch(rt: Runtime, site_id: str, body: dict) -> "tuple[int, dict]":
     if not isinstance(changes, dict) or not changes:
         return _err(400, "bad_args", "changes: {field: value} needed")
     from .tools.sites import refusal
-    refused = refusal(rt, {"action": "update", "site": site_id, "changes": changes})
+    refused = refusal(rt, {"action": "update", "site": site_id, "changes": changes}, from_page=True)
     if refused:
         return _err(403, "refused", refused["message"])
     try:
@@ -742,3 +758,118 @@ def site_activity(rt: Runtime, site_id: str, limit: int = 50) -> "tuple[int, dic
     except (ValueError, StoreError) as e:
         return _err(400, "bad_args", str(e))
     return 200, {"ok": True, "site": site_id, "lines": found["lines"], "limit": found["limit"]}
+
+
+# --- v0.6 site change sets, captures and compare (R62) ------------------------------------------
+
+def site_changeset(rt: Runtime, site_id: str) -> "tuple[int, dict]":
+    """GET /sites/{id}/changeset: staged and applied lines of the site's change set."""
+    from . import changeset as cs_mod
+    try:
+        site = rt.site(site_id)
+    except NotFound as e:
+        return _err(404, "not_found", str(e))
+    review_url = site["url"].rstrip("/") + "/wp-admin/admin.php?page=wpbruecke-review"
+    facts = rt.site_facts(site)
+    if not (facts.get("connector") or facts.get("connector_ns")):
+        return 200, {"ok": True, "site": site_id, "supported": False, "ops": [], "snapshots": [],
+                     "review_url": review_url, "preview_url": None,
+                     "note": "Site change sets need the WPBrücke connector 0.6.0 or newer."}
+    refusal = rt.require(site, "keyed_read")
+    if refusal is not None:
+        return 200, {"ok": True, "site": site_id, "supported": False, "ops": [], "snapshots": [],
+                     "review_url": review_url, "preview_url": None, "note": refusal.message}
+    try:
+        data = cs_mod.get(rt, site)
+    except WPError as e:
+        if e.status == 404 or e.kind == "not_found":
+            return 200, {"ok": True, "site": site_id, "supported": False, "ops": [], "snapshots": [],
+                         "review_url": review_url, "preview_url": None,
+                         "note": "Update the WPBrücke connector on this site to 0.6.0 for site change sets."}
+        return _err(502, e.kind, e.message)
+    return 200, {
+        "ok": True,
+        "site": site_id,
+        "supported": True,
+        "run": data.get("run"),
+        "ops": data.get("ops") or [],
+        "snapshots": data.get("snapshots") or [],
+        "review_url": data.get("review_url") or review_url,
+        "preview_url": data.get("preview_url"),
+    }
+
+
+def site_changeset_preview(rt: Runtime, site_id: str, body: dict | None = None) -> "tuple[int, dict]":
+    """POST /sites/{id}/changeset/preview: signed change-set preview link for Desktop."""
+    from . import changeset as cs_mod
+    try:
+        site = rt.site(site_id)
+    except NotFound as e:
+        return _err(404, "not_found", str(e))
+    refusal = rt.require(site, "draft_stage")
+    if refusal is not None:
+        return _err(403, refusal.code, refusal.message)
+    body = body or {}
+    try:
+        res = cs_mod.preview(rt, site, path=body.get("path"), post_id=body.get("post_id"))
+    except ValueError as e:
+        return _err(400, "bad_args", str(e))
+    except WPError as e:
+        return _err(502 if e.status != 404 else 404, e.kind, e.message)
+    return 200, {"ok": True, "site": site_id, **res}
+
+
+def site_captures(rt: Runtime, site_id: str) -> "tuple[int, dict]":
+    """GET /sites/{id}/captures: reference/migration captures stored for this site, newest first."""
+    try:
+        rt.site(site_id)
+    except NotFound as e:
+        return _err(404, "not_found", str(e))
+    caps = []
+    root = rt.store.dir("captures")
+    for p in root.rglob("capture.json"):
+        rec = rt.store.read_json(p, None)
+        if not isinstance(rec, dict) or rec.get("site") != site_id:
+            continue
+        caps.append({
+            "id": rec.get("id") or p.parent.name,
+            "site": site_id,
+            "url": rec.get("url") or "",
+            "mode": rec.get("mode") or "reference_only",
+            "widths": rec.get("widths") or [],
+            "sections_count": len(rec.get("sections") or []),
+            "images_count": len(rec.get("images") or []),
+            "colors": (rec.get("colors") or [])[:8],
+            "fonts": (rec.get("fonts") or [])[:6],
+            "created_at": rec.get("created_at") or "",
+            "cookie_wall_detected": bool(rec.get("cookie_wall_detected")),
+        })
+    caps.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    return 200, {"ok": True, "site": site_id, "captures": caps}
+
+
+def site_compare(rt: Runtime, site_id: str) -> "tuple[int, dict]":
+    """GET /sites/{id}/compare: proof runs with structural compare scores for this site, newest first."""
+    try:
+        rt.site(site_id)
+    except NotFound as e:
+        return _err(404, "not_found", str(e))
+    compares = []
+    for p in rt.store.dir("proofs").glob("*/run.json"):
+        run = rt.store.read_json(p, None)
+        if not isinstance(run, dict) or not run.get("compare"):
+            continue
+        target = run.get("target") or {}
+        if target.get("site") != site_id:
+            continue
+        compares.append({
+            "proof_id": run.get("id") or p.parent.name,
+            "site": site_id,
+            "reference_url": run.get("reference_url") or "",
+            "target_url": target.get("url") or "",
+            "finished_at": run.get("finished_at") or "",
+            "compare": run.get("compare"),
+            "hotlinks": run.get("hotlinks") or [],
+        })
+    compares.sort(key=lambda c: c.get("finished_at") or "", reverse=True)
+    return 200, {"ok": True, "site": site_id, "compares": compares}

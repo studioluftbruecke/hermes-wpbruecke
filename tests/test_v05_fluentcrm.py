@@ -478,8 +478,8 @@ def test_only_the_packs_abilities_run(tmp_path):
     got = mod("abilities").run_declared(rt, rt.site("s"), "fluent-crm/send-email-to-contact", {"email": "a@b.test"})
     assert got.error == "ability_not_declared" and fake.calls == []
     spec = mod("packs").get("fluentcrm")
-    assert sorted(spec.ops) == ["crm-context", "draft-campaign", "get-campaign", "list-campaigns", "preview-campaign",
-                                "schedule-campaign", "send-test"]
+    assert sorted(spec.ops) == ["create-list", "create-tag", "crm-context", "draft-campaign", "get-campaign",
+                                "list-campaigns", "preview-campaign", "schedule-campaign", "send-test", "signup-form"]
     assert {op.ability for op in spec.ops.values() if op.ability} == {
         "fluent-crm/get-crm-context", "fluent-crm/list-campaigns", "fluent-crm/get-campaign",
         "fluent-crm/change-campaign-status"}

@@ -48,13 +48,16 @@ DEFAULT_WIDTHS = [1440, 768, 390]
 AUTHORS = ("hermes", "person", "page", "cli", "settings", "migration", "check")
 LEGACY_FIELDS = ("publishing", "never_publish_never_send", "agent_writes")
 LEVELS = ("read_public", "read", "drafts", "publish")
-# Fields that widen or redirect what the agent may do: an agent edit of these asks the user first
+BUILD_GATES = ("person", "automatic")
+# Fields that widen or redirect what the agent can do: an agent edit of these asks the user first
 # (hooks.py), and an unattended run may not change them at all.
 GUARDED_FIELDS = frozenset({"url", "login", "key_slot", "connect_ip", "automations", "packs"})
 # A keyed site's url, login and key_slot come from its settings group; no tool or request body sets them.
 SETTINGS_FIELDS = frozenset({"url", "login", "key_slot"})
-# Written by WPBrücke itself: access by the page's Confirm, username by the connection check.
-SYSTEM_FIELDS = frozenset({"access", "username"})
+# Person-only fields written from the WPBrücke Desktop page (PATCH /sites/{id}), never by a tool.
+PAGE_ONLY_FIELDS = frozenset({"build"})
+# Written by WPBrücke itself or the Desktop page only: access by Confirm, username by check, build on the page.
+SYSTEM_FIELDS = frozenset({"access", "username", "build"})
 _FP_RE = re.compile(r"^[0-9a-f]{12}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _GSC_DOMAIN = re.compile(r"^sc-domain:[A-Za-z0-9.-]{1,253}$")
@@ -87,6 +90,7 @@ def defaults(site_id: str = "") -> dict:
         "id": site_id, "url": "", "login": "", "username": "", "key_slot": 0, "access": None, "connect_ip": "",
         "group": "", "label": "",
         "packs": {pid: False for pid in packs_mod.ids()},
+        "build": {"gates": "person"},
         "design": {},
         "proof": {"widths": list(DEFAULT_WIDTHS), "extra_hosts": []},
         "memory": {"tone": "", "languages": [], "do_not_touch": [], "notes": ""},
@@ -143,6 +147,19 @@ def _access(value: Any) -> Optional[dict]:
         raise SiteError("access.caps_fingerprint must be 12 hex characters")
     return {"level": level, "role": str(value.get("role") or "")[:60], "caps_fingerprint": fp,
             "confirmed_at": str(value.get("confirmed_at") or "")[:40]}
+
+
+def _build(value: Any) -> dict:
+    """Build-run settings: currently {gates: 'person' | 'automatic'}, default 'person' (A63, R6)."""
+    if value in (None, "", {}):
+        return {"gates": "person"}
+    if not isinstance(value, dict) or set(value) - {"gates"}:
+        raise SiteError("build has only gates (person or automatic)")
+    raw_gates = value.get("gates")
+    gates = "person" if raw_gates is None else str(raw_gates).strip()
+    if gates not in BUILD_GATES:
+        raise SiteError(f"build.gates must be one of {', '.join(BUILD_GATES)}")
+    return {"gates": gates}
 
 
 def _design(value: Any) -> dict:
@@ -229,6 +246,7 @@ def validate(raw: dict) -> dict:
         site["packs"] = packs_mod.validate_site_packs(raw.get("packs"), _bool)
     except packs_mod.UnknownPack as e:
         raise UnknownPackError(str(e)) from None
+    site["build"] = _build(raw.get("build"))
     site["design"] = _design(raw.get("design"))
     proof = raw.get("proof") or {}
     if not isinstance(proof, dict) or set(proof) - {"widths", "extra_hosts"}:
@@ -406,6 +424,10 @@ class SiteStore:
                 if wanted != old.get("access") and not confirm:
                     raise SiteError("access is written only by Confirm on the WPBrücke page")
                 new["access"] = wanted
+            if "build" in (changes or {}) and author == "hermes":
+                wanted_build = _build(changes["build"])
+                if wanted_build != old.get("build"):
+                    raise SiteError("build is set on the WPBrücke page only")
             if host_of(new) != host_of(old):
                 self._check_host(new)
             lines = diff(old, new)
@@ -425,6 +447,8 @@ class SiteStore:
         data = validate(data)
         current = self.get(site_id)
         data["access"] = (current or {}).get("access")  # a restore never brings back an old confirmation
+        if author == "hermes" and current:
+            data["build"] = current.get("build", {"gates": "person"})
         if current and current.get("key_slot"):
             data.update({k: current[k] for k in SETTINGS_FIELDS})
         return self.update(site_id, data, author)

@@ -177,6 +177,14 @@ def refusal(builder: dict, what: str) -> str:
 
 # --- blocks an edit would drop (D21 a) ----------------------------------------------------------------
 
+# Known v0.7 pack block names/prefixes (their namespaces are opened when each pack is enabled).
+KNOWN_PACK_BLOCKS = (
+    "fluentfom/guten-block",
+    "fluentform/guten-block",
+    "fluent-booking/calendar",
+    "tribe/*",
+)
+
 _BLOCK_RE = re.compile(r"<!--\s+wp:([a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*)?)(?=[\s/]|-->)")
 
 

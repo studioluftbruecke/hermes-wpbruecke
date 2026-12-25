@@ -1,0 +1,17 @@
+{
+  "blocks": [
+    {"block": "generateblocks/element", "tag": "section", "styles": {"padding": "40px", "backgroundColor": "#F7F3EC"}, "children": [{"block": "generateblocks/text", "tag": "h2", "content": "Element Heading", "styles": {"color": "#22201D"}}]},
+    {"block": "generateblocks/text", "tag": "p", "content": "Plain styled text", "styles": {"fontSize": "18px", "color": "#333333"}},
+    {"block": "generateblocks/text", "tag": "a", "content": "With Icon", "href": "#go", "icon": "<svg viewBox=\"0 0 16 16\" xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg>", "iconLocation": "before", "styles": {"display": "inline-flex", "columnGap": "8px"}},
+    {"block": "generateblocks/media", "src": "/wp-content/uploads/hero.png", "alt": "Hero photo", "mediaId": 12, "styles": {"maxWidth": "100%", "height": "auto"}},
+    {"block": "generateblocks/media", "src": "/wp-content/uploads/thumb.png", "alt": "Linked thumb", "linkHtmlAttributes": {"href": "https://example.org/gallery"}},
+    {"block": "generateblocks/shape", "html": "<svg viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0h24v24H0z\"/></svg>", "styles": {"color": "#C4472B"}},
+    {"block": "generateblocks/query", "attrs": {"queryType": "WP_Query", "query": {"post_type": "post", "per_page": 3}}, "children": [
+      {"block": "generateblocks/looper", "styles": {"display": "grid", "gridTemplateColumns": "repeat(3, minmax(0, 1fr))"}, "children": [
+        {"block": "generateblocks/loop-item", "styles": {"padding": "16px"}, "children": [{"block": "generateblocks/text", "tag": "h3", "content": "Post title"}]}
+      ]},
+      {"block": "generateblocks/query-page-numbers", "attrs": {"midSize": 2}, "styles": {"display": "flex", "columnGap": "8px"}},
+      {"block": "generateblocks/query-no-results", "children": [{"block": "generateblocks/text", "tag": "p", "content": "No posts found."}]}
+    ]}
+  ]
+}

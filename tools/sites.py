@@ -8,7 +8,7 @@ from .. import builders as builders_mod
 from .. import features as features_mod
 from .. import packs as packs_mod
 from ..runtime import NotFound, Runtime
-from ..sites import GUARDED_FIELDS, SETTINGS_FIELDS, SYSTEM_FIELDS, SiteError, UnknownPackError
+from ..sites import GUARDED_FIELDS, PAGE_ONLY_FIELDS, SETTINGS_FIELDS, SYSTEM_FIELDS, SiteError, UnknownPackError
 
 ACTIONS = ("list", "get", "add", "update", "history", "restore", "remove")
 
@@ -65,10 +65,11 @@ def overview_row(rt: Runtime, site: dict, refresh: bool = False) -> dict:
     }
 
 
-def refusal(rt: Runtime, args: Any) -> "dict | None":
+def refusal(rt: Runtime, args: Any, *, from_page: bool = False) -> "dict | None":
     """A call this tool refuses outright, before any card: the error dict, or None."""
     if not isinstance(args, dict):
         return None
+    blocked_system = (SYSTEM_FIELDS - PAGE_ONLY_FIELDS) if from_page else SYSTEM_FIELDS
     action = args.get("action")
     if action == "add":
         fields = args.get("fields") or {}
@@ -76,8 +77,12 @@ def refusal(rt: Runtime, args: Any) -> "dict | None":
             bad = _unknown_packs(fields)
             if bad:
                 return bad
-            if set(fields) & SYSTEM_FIELDS:
-                return _refused(f"{', '.join(sorted(set(fields) & SYSTEM_FIELDS))} is written by WPBrücke itself "
+            hit = set(fields) & blocked_system
+            if hit:
+                if "build" in hit:
+                    return _refused(f"{', '.join(sorted(hit))} cannot be set by a tool: "
+                                    "build.gates is set on the WPBrücke page")
+                return _refused(f"{', '.join(sorted(hit))} is written by WPBrücke itself "
                                 "(access only by Confirm on the WPBrücke page)")
             if fields.get("key_slot") or fields.get("login"):
                 return _refused("a site with a password is connected in a Site N group of the plugin settings "
@@ -90,8 +95,12 @@ def refusal(rt: Runtime, args: Any) -> "dict | None":
         bad = _unknown_packs(changes)
         if bad:
             return bad
-        if set(changes) & SYSTEM_FIELDS:
-            return _refused(f"{', '.join(sorted(set(changes) & SYSTEM_FIELDS))} cannot be changed by a tool: the "
+        hit = set(changes) & blocked_system
+        if hit:
+            if "build" in hit:
+                return _refused(f"{', '.join(sorted(hit))} cannot be changed by a tool: "
+                                "build.gates is set on the WPBrücke page")
+            return _refused(f"{', '.join(sorted(hit))} cannot be changed by a tool: the "
                             "access level is confirmed only on the WPBrücke page")
         touched = set(changes) & SETTINGS_FIELDS
         if touched:

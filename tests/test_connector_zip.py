@@ -34,9 +34,13 @@ def test_every_php_file_and_the_licence_are_inside(tmp_path):
     want = {f"wpbruecke-connector/{p.relative_to(cz.SOURCE).as_posix()}" for p in cz.SOURCE.rglob("*.php")}
     assert want and want <= set(info["files"])
     for name in ("wpbruecke-connector.php", "uninstall.php", "readme.txt", "LICENSE", "includes/role.php",
-                 "includes/preview.php", "includes/review.php", "includes/seo.php", "includes/updates.php",
-                 "includes/abilities.php", "includes/rest.php"):
+                 "includes/preview.php", "includes/review.php", "includes/changeset.php", "includes/seo.php",
+                 "includes/updates.php", "includes/abilities.php", "includes/rest.php",
+                 "includes/events.php", "includes/fluentbooking.php", "includes/fluentforms.php",
+                 "includes/kinds-wc.php", "includes/legal.php"):
         assert f"wpbruecke-connector/{name}" in info["files"]
+    for mod_name in cz.declared_modules():
+        assert f"wpbruecke-connector/includes/{mod_name}" in info["files"]
 
 
 def test_header_version_matches_constant():

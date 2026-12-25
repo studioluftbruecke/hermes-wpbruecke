@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       WPBrücke Connector
- * Description:       Companion for the WPBrücke Hermes plugin: a reader role (reads drafts, every write refused over REST and XML-RPC), a drafter role (Contributor plus uploads), two WooCommerce shop roles (draft products only, or also publish products), a FluentCRM screen where an administrator decides what Hermes may do in FluentCRM, signed preview links for drafts, SEO title and description fields, update counts, the page builder of each post, and a review screen where your own login publishes or applies staged changes. It never publishes on its own.
- * Version:           0.5.0
+ * Description:       Companion for the WPBrücke Hermes plugin: a reader role (reads drafts, every write refused over REST and XML-RPC), a drafter role (Contributor plus uploads), two WooCommerce shop roles (draft products only, or also publish products), a FluentCRM screen where an administrator decides what Hermes can do in FluentCRM, signed preview links for drafts, SEO title and description fields, update counts, the page builder of each post, and a review screen where your own login publishes or applies staged changes. It never publishes on its own.
+ * Version:           0.7.0
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Author:            Studio Luftbrücke
@@ -17,21 +17,71 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WPBRUECKE_CONNECTOR_VERSION', '0.5.0' );
+define( 'WPBRUECKE_CONNECTOR_VERSION', '0.7.0' );
 define( 'WPBRUECKE_CONNECTOR_FILE', __FILE__ );
 
-require_once __DIR__ . '/includes/role.php';
-require_once __DIR__ . '/includes/reader.php';
-require_once __DIR__ . '/includes/preview.php';
-require_once __DIR__ . '/includes/seo.php';
-require_once __DIR__ . '/includes/updates.php';
-require_once __DIR__ . '/includes/review.php';
-require_once __DIR__ . '/includes/abilities.php';
-require_once __DIR__ . '/includes/rest.php';
-require_once __DIR__ . '/includes/builders.php';
-require_once __DIR__ . '/includes/elementor.php';
-require_once __DIR__ . '/includes/shop.php';
-require_once __DIR__ . '/includes/fluentcrm.php';
+/**
+ * Ordered list of connector modules under includes/.
+ *
+ * Tracks append their own includes/*.php files here (and any includes/kinds-*.php file is
+ * also loaded in sorted order right after these, so change-set kind modules do not conflict).
+ *
+ * @return string[] Relative PHP filenames inside includes/.
+ */
+function wpbruecke_connector_modules() {
+	return array(
+		'role.php',
+		'reader.php',
+		'preview.php',
+		'seo.php',
+		'updates.php',
+		'review.php',
+		'changeset.php',
+		'kinds-core.php',
+		'kinds-gp.php',
+		'site-health.php',
+		'abilities.php',
+		'rest.php',
+		'builders.php',
+		'elementor.php',
+		'events.php',
+		'shop.php',
+		'fluentbooking.php',
+		'kinds-wc.php',
+		'fluentcrm.php',
+		'fluentforms.php',
+		'legal.php',
+		'gp.php',
+	);
+}
+
+/**
+ * Load every module in wpbruecke_connector_modules(), followed by any additional
+ * includes/kinds-*.php files in sorted order.
+ */
+function wpbruecke_load_modules() {
+	$includes = __DIR__ . '/includes/';
+	$loaded   = array();
+	foreach ( wpbruecke_connector_modules() as $file ) {
+		$path = $includes . $file;
+		if ( is_readable( $path ) ) {
+			require_once $path;
+			$loaded[ $file ] = true;
+		}
+	}
+	$extra = glob( $includes . 'kinds-*.php' );
+	if ( is_array( $extra ) ) {
+		sort( $extra );
+		foreach ( $extra as $path ) {
+			$base = basename( $path );
+			if ( empty( $loaded[ $base ] ) && is_readable( $path ) ) {
+				require_once $path;
+				$loaded[ $base ] = true;
+			}
+		}
+	}
+}
+wpbruecke_load_modules();
 
 /**
  * Activation: the reader and drafter roles and the preview secret.

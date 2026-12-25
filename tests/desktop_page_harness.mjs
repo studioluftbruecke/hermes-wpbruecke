@@ -430,7 +430,7 @@ function siteRow(id, extra) {
 const FLEET = [
   siteRow('shop', { group: 1, health: { verdict: 'broken', since: NOW_S - 5400 }, builders: ['elementor', 'blocks'],
     packs: { generatepress: { label: 'GeneratePress', detected: false, on: false, needs: null } } }),
-  siteRow('news', { group: 2, connector: '0.5.0', health: { verdict: 'updating', since: NOW_S - 120 }, builders: ['blocks'], packs: {} }),
+  siteRow('news', { group: 2, connector: '0.7.0', health: { verdict: 'updating', since: NOW_S - 120 }, builders: ['blocks'], packs: {} }),
   siteRow('blog', { group: 3, connector: '0.1.0' })
 ]
 
@@ -460,7 +460,7 @@ function siteDetail(row, connector) {
 }
 
 const PACKAGE = { ok: true, path: '/hermes/plugin-data/agent-plugin-wpbruecke-0000/connector/wpbruecke-connector.zip',
-  filename: 'wpbruecke-connector-0.5.0.zip', version: '0.5.0', sha256: '0'.repeat(64), bytes: 21000, workspace: 'host' }
+  filename: 'wpbruecke-connector-0.7.0.zip', version: '0.7.0', sha256: '0'.repeat(64), bytes: 21000, workspace: 'host' }
 
 // The site's write log as GET /sites/{id}/activity answers it: newest first.
 const ACTIVITY = {
@@ -482,7 +482,7 @@ const ACTIVITY = {
 const SCENARIOS = {
   'settings-missing': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null },
   'settings-older': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: '0.1.0' })], connector: '0.1.0' },
-  'settings-current': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: '0.5.0' })], connector: '0.5.0' },
+  'settings-current': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: '0.7.0' })], connector: '0.7.0' },
   'settings-ssh': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null, pkg: { ...PACKAGE, workspace: 'ssh' } },
   'settings-fail': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null,
     pkg: new Error('500: {"ok": false, "error": "zip_failed", "message": "The connector zip could not be written: disk full"}') },
@@ -560,7 +560,7 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
     got.connector = { line, cli, download: download.length, install: install.length }
     const wantsGet = scenarioName === 'settings-missing' || scenarioName === 'settings-older' || scenarioName === 'settings-ssh' || scenarioName === 'settings-fail'
     if (scenarioName === 'settings-older') check('badge older', line.includes('v0.1.0 · older than needed'), line)
-    else if (scenarioName === 'settings-current') check('badge current', line.includes('v0.5.0') && !line.includes('older'), line)
+    else if (scenarioName === 'settings-current') check('badge current', line.includes('v0.7.0') && !line.includes('older'), line)
     else check('badge not installed', line.includes('not installed'), line)
     if (!wantsGet) {
       check('nothing to get', getBlock.length === 0 && postCount() === 0, { blocks: getBlock.length, posts: postCount() })

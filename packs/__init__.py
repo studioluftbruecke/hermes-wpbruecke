@@ -75,6 +75,7 @@ class OpSpec:
     card: Optional[Callable[[Any, dict, dict], str]] = None
     gate_for: Optional[Callable[[Any, dict, dict], str]] = None
     run: Optional[Callable[[Any, dict, dict, Callable[[dict], dict]], dict]] = None
+    confirm: Any = False              # two-step confirm ops (bool or config dict; Track F)
 
     def __post_init__(self) -> None:
         if bool(self.ability) == bool(self.route):
@@ -85,6 +86,8 @@ class OpSpec:
             raise ValueError(f"OpSpec gate {self.gate!r} is not one of {', '.join(GATES)}")
         if self.method is not None and (self.ability or self.method not in ("GET", "POST", "PUT", "DELETE")):
             raise ValueError("OpSpec method is for routes only: GET, POST, PUT or DELETE")
+        if not isinstance(self.confirm, (bool, dict)):
+            raise ValueError("OpSpec confirm must be a bool or dict")
 
     @property
     def writes(self) -> bool:
@@ -127,6 +130,10 @@ class PackSpec:
     permissions: Optional[Callable[[Any, dict], dict]] = None   # (rt, site) -> {permission: bool}
     screens: dict = field(default_factory=dict)       # permission -> the sentence naming the wp-admin screen;
                                                       # key "" is the fallback for any permission
+    # optional wp_doctor hooks (v0.6 M-S0): registered packs surface doctor data without editing tools/doctor.py
+    doctor_view: Optional[Callable[[Any, dict, dict, bool], Optional[dict]]] = None
+    doctor_line: Optional[Callable[[dict], Any]] = None
+    doctor_key: Optional[str] = None
 
 
 def _theme_slugs(facts: dict) -> list:
@@ -141,12 +148,19 @@ def _gp_detect(facts: dict, post: Optional[dict] = None) -> bool:
 
 
 def _gp_tokens(client, facts: dict) -> dict:
-    """GeneratePress' global colours through the connector's read-only ability ``gp-brand-get``."""
-    got = client.get("/wp-json/wp-abilities/v1/abilities/wpbruecke/gp-brand-get/run")
-    colors = [{"slug": str(c.get("slug") or ""), "name": str(c.get("name") or c.get("slug") or ""),
-               "value": str(c.get("color") or "")}
-              for c in (got or {}).get("colors") or [] if isinstance(c, dict) and c.get("slug")]
-    return {"colors": colors, "fonts": {"body": "", "headings": ""}, "logo": None, "source": "generatepress"}
+    """GeneratePress' global colours and live typography rules (fixes S7)."""
+    from .generatepress import kinds as _gp_kinds
+    return _gp_kinds.read_gp_tokens(client, facts)
+
+
+def _gp_doctor_view(rt, site: dict, facts: dict, refresh: bool = True) -> Optional[dict]:
+    from .generatepress import kinds as _gp_kinds
+    return _gp_kinds.doctor_view(rt, site, facts, refresh=refresh)
+
+
+def _gp_doctor_line(view: dict) -> Any:
+    from .generatepress import kinds as _gp_kinds
+    return _gp_kinds.doctor_line(view)
 
 
 def _elementor_detect(facts: dict, post: Optional[dict] = None) -> bool:
@@ -173,6 +187,7 @@ REGISTRY: dict = {
         block_namespaces=("generateblocks", "generatepress"),
         features=(PackFeature("build_run", "GeneratePress pack: build runs as GenerateBlocks drafts", rights=("draft",),
                               keyed=True),),
+        doctor_view=_gp_doctor_view, doctor_line=_gp_doctor_line, doctor_key="generatepress",
     ),
     "elementor": PackSpec(
         id="elementor", label="Elementor", kind="builder", detect=_elementor_detect,
@@ -184,6 +199,46 @@ REGISTRY: dict = {
     "woocommerce": _woocommerce.PACK,
     "fluentcrm": _fluentcrm.SPEC,
 }
+
+_PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
+_CHANGE_LISTENERS: list = []
+
+
+def on_change(callback: Callable[[], None]) -> None:
+    """Subscribe to pack registry updates (register/unregister) so downstream registries stay in sync."""
+    if callback not in _CHANGE_LISTENERS:
+        _CHANGE_LISTENERS.append(callback)
+
+
+def _notify_change() -> None:
+    for cb in list(_CHANGE_LISTENERS):
+        cb()
+
+
+def register(spec: PackSpec, *, replace: bool = False) -> PackSpec:
+    """Register a pack (its ops, known block namespaces, features and doctor hooks) through one call."""
+    if not isinstance(spec, PackSpec):
+        raise TypeError("pack must be a PackSpec")
+    if not _PACK_ID_RE.match(str(spec.id or "")):
+        raise ValueError(f"pack id {spec.id!r} must be a lowercase slug")
+    if spec.kind not in KINDS:
+        raise ValueError(f"pack kind {spec.kind!r} is not one of {', '.join(KINDS)}")
+    if spec.id in REGISTRY and not replace:
+        raise ValueError(f"pack {spec.id!r} is already registered")
+    REGISTRY[spec.id] = spec
+    _notify_change()
+    return spec
+
+
+def unregister(pack_id: str) -> Optional[PackSpec]:
+    """Remove a registered pack by id and notify listeners; returns the removed PackSpec or None."""
+    removed = REGISTRY.pop(str(pack_id), None)
+    if removed is not None:
+        _notify_change()
+    return removed
+
+
+from . import fluentbooking as _fluentbooking  # noqa: E402,F401
 
 
 def ids() -> list:
@@ -320,6 +375,10 @@ def merge_design(live: dict, overrides: Optional[dict]) -> dict:
     out = {"colors": [dict(c) for c in live.get("colors") or []],
            "fonts": dict(live.get("fonts") or {"body": "", "headings": ""}),
            "logo": live.get("logo"), "source": live.get("source"), "overridden": []}
+    if "typography" in live:
+        out["typography"] = [dict(r) for r in live.get("typography") or [] if isinstance(r, dict)]
+    if "font_manager" in live:
+        out["font_manager"] = [dict(f) for f in live.get("font_manager") or [] if isinstance(f, dict)]
     ov = overrides or {}
     by_slug = {c["slug"]: c for c in out["colors"]}
     for c in ov.get("colors") or []:
@@ -370,3 +429,8 @@ def design_tokens(rt, site: dict, refresh: bool = False, clock: Callable[[], flo
     if error:
         out["error"] = error
     return out
+
+
+from . import events as _events  # noqa: E402,F401
+
+from . import fluentforms as _fluentforms  # noqa: E402, F401

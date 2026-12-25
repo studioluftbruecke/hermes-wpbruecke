@@ -1,9 +1,12 @@
 # WooCommerce pack
 
-**Scope:** the WooCommerce pack lists products, writes draft products (name, description, prices,
-categories, featured image), and at the Publish level creates and updates live products with a
-read-back; it never reads or changes orders or customers and never deletes a product. Say that sentence
-when a request falls outside it; the person does such work in WooCommerce.
+**Scope:** the WooCommerce pack lists products, writes simple and variable draft products (per-product
+attributes, variations, Germanized fields, gift vouchers, workshop tickets, shop page intro/outro copy),
+manages product terms at the Publish level, creates and updates live products with a read-back at the
+Publish level, and stages allowlisted store settings, shipping zones, offline payment text, tax display,
+Germanized withdrawal options and coupons through `wp_changeset` for admin Apply and Undo; it never reads
+or changes orders or customers, never writes payment accounts/IBANs or tax rates, and never deletes a
+product. Say that sentence when a request falls outside it; the person does such work in WooCommerce.
 
 ## When it applies
 
@@ -29,10 +32,29 @@ No op asks for a card: reads need none, and writes run inside the site's level.
 | Op | Level | Through | What it does |
 |---|---|---|---|
 | `products-query` | read | ability `woocommerce/products-query` (`read_private_products`) | lists products: `search`, `sku`, `status`, `stock_status`, `id`, `page`, `per_page` (default 10) |
-| `draft-product` | drafts | connector route `POST shop/product` (`edit_products`) | a new draft product, or with `id` an edit of a draft simple product; always saved as a draft |
-| `create-product` | publish | ability `woocommerce/product-create` (`publish_products`) | creates a product (`status: publish` makes it live), then reads it back |
-| `update-product` | publish | ability `woocommerce/product-update` (`edit_published_products`) | changes a product, a live one too, then reads it back |
+| `draft-product` | drafts | connector route `POST shop/product` (`edit_products`) | creates or edits a simple or variable draft product (per-product attributes, Germanized fields, categories, featured image); always saved as a draft |
+| `save-variation` | drafts | connector route `POST shop/variations` (`edit_products`) | creates or updates variations under a draft variable product (or any editable variable product at Publish level), including per-variation prices, SKU, stock and Germanized fields |
+| `manage-terms` | publish | connector route `POST shop/terms` (`manage_product_terms`) | Publish level only (D63): creates or updates product categories, tags, global attributes (`pa_*`) and Germanized taxonomy terms; refused at Drafts level |
+| `product-germanized` | drafts | connector route `POST shop/product` (`edit_products`) | sets WooCommerce Germanized product fields (`delivery_time`, `unit`, `unit_base`, `unit_product`, `unit_price_regular`, `unit_price_sale`, `price_label`, `mini_desc`) via `wc_gzd_get_product()` at both Drafts and Publish levels |
+| `shop-page` | read | connector route `GET info` | prepares Cart, Checkout, My Account or Shop page markup with intro/outro copy while strictly preserving WooCommerce's core blocks (`woocommerce/cart`, `woocommerce/checkout`, `woocommerce/product-collection`) |
+| `draft-voucher` | drafts | connector route `POST shop/product` (`edit_products`) | recipe: creates a virtual digital gift voucher draft (simple with `regular_price`, or variable with multiple amounts as variations) |
+| `draft-ticket` | drafts | connector route `POST shop/product` (`edit_products`) | recipe: creates a virtual workshop ticket draft with seat stock and optional link to an event |
+| `create-product` | publish | ability `woocommerce/product-create` (`publish_products`) | creates a product (`status: publish` makes it live), optional Germanized fields via `shop/product`, then reads it back |
+| `update-product` | publish | ability `woocommerce/product-update` (`edit_published_products`) | changes a product, a live one too, plus optional Germanized fields, then reads it back |
 | `prove-product` | read | connector route `POST preview-link`, then the proof browser | the product page at the site's proof widths: a draft through the signed preview link, a live product at its permalink |
+
+## Store change-set kinds (`wp_changeset`, connector 0.7.0+)
+
+Stage store configuration into the same site change set for one administrator **Apply** (requires `manage_woocommerce`) and snapshot **Undo**:
+
+| Kind | Key / Shape | What it stages |
+|---|---|---|
+| `wc_setting` | allowlisted option key (`woocommerce_store_*`, `woocommerce_currency*`, `woocommerce_allowed_countries`, `woocommerce_email_from_*`, `woocommerce_email_*_color`, etc.) | store address, currency, selling/shipping countries, and email styling (never email recipient keys, `enabled`, or IBANs) |
+| `wc_shipping_zone` | zone key + `{name, locations[], methods[{type: flat_rate|free_shipping|local_pickup, ...}]}` | shipping zones and methods; Undo preserves zone method instance IDs |
+| `wc_offline_payment` | `bacs` or `cod` (`{title, description, instructions}`) | offline payment copy only (never `enabled` and never `woocommerce_bacs_accounts`/IBANs) |
+| `wc_tax_display` | allowlisted display key (`woocommerce_tax_display_shop`, `woocommerce_tax_display_cart`, `woocommerce_price_display_suffix`, `woocommerce_tax_total_display`, `woocommerce_prices_include_tax`, `woocommerce_gzd_small_enterprise`) | tax display & small-enterprise (`§ 19 UStG`) flags; math-changing keys carry a clear review warning; tax rates stay the person's |
+| `wc_withdrawal` | `woocommerce_withdraw_from_contract_page_id`, `eu_owb_woocommerce_enable_embed`, `eu_owb_woocommerce_embed_everywhere` | Germanized EU withdrawal button page and reach |
+| `wc_coupon` | coupon code (`{discount_type: percent|fixed_cart|fixed_product, amount, usage_limit, date_expires, ...}`) | discount coupon created/updated on admin Apply and cleanly restored on Undo |
 
 ## Write a draft product, then prove it
 
@@ -98,7 +120,10 @@ log (`wp_doctor action=log`, tool `wp_pack`, the product name as its label).
 
 ## What the pack never does
 
-- It never reads or changes orders, refunds, customers, coupons or store settings, and never deletes a
-  product. WooCommerce's abilities for those are seen but not enabled (`wp_doctor` lists them).
-- It never publishes at the Drafts level and never edits another user's product.
-- It never changes variations or a product's type. The person does that in WooCommerce.
+- It never reads or changes orders, refunds, customers, payment accounts/IBANs (`woocommerce_bacs_accounts`),
+  gateway `enabled` flags, email recipients, or tax rates, and never deletes a product. WooCommerce's abilities
+  for orders/customers are seen but not enabled (`wp_doctor` lists them).
+- Store settings and coupons are never written live directly by Hermes: they are staged via `wp_changeset`
+  (`wc_*` kinds) and take effect only when an administrator clicks **Apply** on WPBrücke Review.
+- It never publishes products or creates live product terms (`manage-terms`) at the Drafts level, and never
+  edits another user's draft product.

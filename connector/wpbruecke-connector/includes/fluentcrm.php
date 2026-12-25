@@ -213,12 +213,14 @@ function wpbruecke_fcrm_save( $user_id, array $boxes, $address ) {
 	$test    = ! empty( $boxes['test'] ) && is_email( $address );
 
 	$all[ $user->ID ] = array(
-		'draft'   => ! empty( $boxes['draft'] ),
-		'test'    => $test,
-		'test_to' => $address,
-		'saved'   => time(),
-		'granted' => wpbruecke_fcrm_granted( $before, $current, $merged ),
-		'contact' => wpbruecke_fcrm_own_contact( $user ),
+		'draft'        => ! empty( $boxes['draft'] ),
+		'test'         => $test,
+		'test_to'      => $address,
+		'signup_form'  => ! empty( $boxes['signup_form'] ),
+		'contact_cats' => ! empty( $boxes['contact_cats'] ),
+		'saved'        => time(),
+		'granted'      => wpbruecke_fcrm_granted( $before, $current, $merged ),
+		'contact'      => wpbruecke_fcrm_own_contact( $user ),
 	);
 	update_option( WPBRUECKE_FCRM_OPTION, $all, false );
 	return ( ! empty( $boxes['test'] ) && ! $test ) ? 'saved_no_address' : 'saved';
@@ -233,16 +235,19 @@ function wpbruecke_fcrm_save( $user_id, array $boxes, $address ) {
  */
 function wpbruecke_fcrm_permissions_for( $user_id ) {
 	$out = array(
-		'fluentcrm'   => null,
-		'version'     => null,
-		'pro_version' => null,
-		'saved'       => false,
-		'user_id'     => (int) $user_id,
-		'view'        => false,
-		'draft'       => false,
-		'test_email'  => false,
-		'send'        => false,
-		'screen'      => admin_url( 'options-general.php?page=' . WPBRUECKE_FCRM_PAGE ),
+		'fluentcrm'    => null,
+		'version'      => null,
+		'pro_version'  => null,
+		'saved'        => false,
+		'user_id'      => (int) $user_id,
+		'view'         => false,
+		'draft'        => false,
+		'test_email'   => false,
+		'send'         => false,
+		'signup_form'  => false,
+		'contact_cats' => false,
+		'mcp_enabled'  => null,
+		'screen'       => admin_url( 'options-general.php?page=' . WPBRUECKE_FCRM_PAGE ),
 	);
 	if ( ! wpbruecke_fcrm_ready() ) {
 		return $out;
@@ -250,17 +255,21 @@ function wpbruecke_fcrm_permissions_for( $user_id ) {
 	$perms = wpbruecke_fcrm_stored_permissions( $user_id );
 	$boxes = wpbruecke_fcrm_boxes( $user_id );
 	$view  = in_array( WPBRUECKE_FCRM_READ, $perms, true );
+	$mcp   = function_exists( 'fluentcrm_get_option' ) ? ( 'yes' === fluentcrm_get_option( 'mcp_enabled', 'yes' ) ) : null;
 	$out   = array_merge(
 		$out,
 		array(
-			'fluentcrm'   => defined( 'FLUENTCAMPAIGN' ) ? 'pro' : 'free',
-			'version'     => defined( 'FLUENTCRM_PLUGIN_VERSION' ) ? FLUENTCRM_PLUGIN_VERSION : null,
-			'pro_version' => defined( 'FLUENTCAMPAIGN_PLUGIN_VERSION' ) ? FLUENTCAMPAIGN_PLUGIN_VERSION : null,
-			'saved'       => null !== $boxes,
-			'view'        => $view,
-			'draft'       => $view && ! empty( $boxes['draft'] ),
-			'test_email'  => $view && ! empty( $boxes['test'] ) && is_email( isset( $boxes['test_to'] ) ? $boxes['test_to'] : '' ),
-			'send'        => in_array( WPBRUECKE_FCRM_MANAGE, $perms, true ),
+			'fluentcrm'    => defined( 'FLUENTCAMPAIGN' ) ? 'pro' : 'free',
+			'version'      => defined( 'FLUENTCRM_PLUGIN_VERSION' ) ? FLUENTCRM_PLUGIN_VERSION : null,
+			'pro_version'  => defined( 'FLUENTCAMPAIGN_PLUGIN_VERSION' ) ? FLUENTCAMPAIGN_PLUGIN_VERSION : null,
+			'saved'        => null !== $boxes,
+			'view'         => $view,
+			'draft'        => $view && ! empty( $boxes['draft'] ),
+			'test_email'   => $view && ! empty( $boxes['test'] ) && is_email( isset( $boxes['test_to'] ) ? $boxes['test_to'] : '' ),
+			'send'         => in_array( WPBRUECKE_FCRM_MANAGE, $perms, true ),
+			'signup_form'  => null !== $boxes && ! empty( $boxes['signup_form'] ),
+			'contact_cats' => null !== $boxes && ! empty( $boxes['contact_cats'] ),
+			'mcp_enabled'  => $mcp,
 		)
 	);
 	return $out;
@@ -379,7 +388,13 @@ function wpbruecke_fcrm_box_open( $box ) {
 	}
 	$p = wpbruecke_fcrm_permissions_for( get_current_user_id() );
 	if ( empty( $p[ $box ] ) ) {
-		$label = 'draft' === $box ? __( 'Write draft campaigns', 'wpbruecke-connector' ) : __( 'Send test emails (with an address)', 'wpbruecke-connector' );
+		$labels = array(
+			'draft'        => __( 'Write draft campaigns', 'wpbruecke-connector' ),
+			'test_email'   => __( 'Send test emails (with an address)', 'wpbruecke-connector' ),
+			'signup_form'  => __( 'Create newsletter signup forms', 'wpbruecke-connector' ),
+			'contact_cats' => __( 'Create lists and tags', 'wpbruecke-connector' ),
+		);
+		$label  = isset( $labels[ $box ] ) ? $labels[ $box ] : $box;
 		/* translators: %s: the box label */
 		return new WP_Error( 'wpbruecke_fcrm_box_off', sprintf( __( 'The site\'s admin has not switched "%s" on for this user (Settings > WPBrücke FluentCRM).', 'wpbruecke-connector' ), $label ), array( 'status' => 403 ) );
 	}
@@ -604,6 +619,441 @@ function wpbruecke_fcrm_routes() {
 }
 add_action( 'rest_api_init', 'wpbruecke_fcrm_routes' );
 
+/* ------------------------------------------------------------------ v0.7 M-F2: signup form, lists & tags */
+
+/**
+ * Dispatch one hardcoded FluentCRM REST POST route while lending the listed FluentCRM permissions
+ * (and optionally fluentform_forms_manager for POST fluent-crm/v2/forms) strictly inside try/finally.
+ *
+ * @param string   $route        Hardcoded REST route under /fluent-crm/v2/.
+ * @param array    $payload      Validated request payload.
+ * @param string[] $fcrm_caps    FluentCRM permissions lent for this one call.
+ * @param bool     $lend_ff_cap  Also lend fluentform_forms_manager (required by FormsController::create).
+ * @return array|WP_Error
+ */
+function wpbruecke_fcrm_lend_rest( $route, array $payload, array $fcrm_caps, $lend_ff_cap = false ) {
+	$uid       = get_current_user_id();
+	$lend_fcrm = function ( $permissions, $user ) use ( $uid, $fcrm_caps ) {
+		if ( $user && (int) $user->ID === $uid ) {
+			$permissions = array_values( array_unique( array_merge( (array) $permissions, $fcrm_caps ) ) );
+		}
+		return $permissions;
+	};
+	$lend_ff   = function ( $allcaps, $caps, $args, $user ) use ( $uid ) {
+		if ( $user && isset( $user->ID ) && (int) $user->ID === $uid ) {
+			$allcaps['fluentform_forms_manager'] = true;
+		}
+		return $allcaps;
+	};
+	$lend_ff_p = function ( $permissions ) use ( $uid ) {
+		if ( get_current_user_id() === $uid ) {
+			$permissions = is_array( $permissions ) ? $permissions : array();
+			if ( ! in_array( 'fluentform_forms_manager', $permissions, true ) ) {
+				$permissions[] = 'fluentform_forms_manager';
+			}
+		}
+		return $permissions;
+	};
+	add_filter( 'fluent_crm/user_permissions', $lend_fcrm, 10, 2 );
+	if ( $lend_ff_cap ) {
+		add_filter( 'user_has_cap', $lend_ff, 10, 4 );
+		add_filter( 'fluentform/current_user_permissions', $lend_ff_p, 10, 1 );
+	}
+	\FluentCrm\App\Services\PermissionManager::currentUserPermissions( false );
+	try {
+		$sub = new WP_REST_Request( 'POST', $route );
+		$sub->set_header( 'Content-Type', 'application/json' );
+		$sub->set_body( wp_json_encode( $payload ) );
+		$sub->set_body_params( $payload );
+		$resp = rest_do_request( $sub );
+	} finally {
+		remove_filter( 'fluent_crm/user_permissions', $lend_fcrm, 10 );
+		if ( $lend_ff_cap ) {
+			remove_filter( 'user_has_cap', $lend_ff, 10 );
+			remove_filter( 'fluentform/current_user_permissions', $lend_ff_p, 10 );
+		}
+		\FluentCrm\App\Services\PermissionManager::currentUserPermissions( false );
+	}
+	if ( is_wp_error( $resp ) ) {
+		return $resp;
+	}
+	if ( $resp instanceof WP_REST_Response && $resp->is_error() ) {
+		return $resp->as_error();
+	}
+	$status = ( $resp instanceof WP_REST_Response ) ? (int) $resp->get_status() : 200;
+	$data   = ( $resp instanceof WP_REST_Response ) ? $resp->get_data() : $resp;
+	$decoded = json_decode( wp_json_encode( $data ), true );
+	if ( is_array( $decoded ) ) {
+		$data = $decoded;
+	}
+	if ( $status >= 400 ) {
+		$msg = is_array( $data ) && ! empty( $data['message'] ) ? (string) $data['message'] : __( 'FluentCRM refused the request.', 'wpbruecke-connector' );
+		return new WP_Error( 'wpbruecke_fcrm_rest_error', $msg, array( 'status' => $status ) );
+	}
+	return is_array( $data ) ? $data : (array) $data;
+}
+
+/**
+ * Whether a post is a draft or staged copy (never live published).
+ *
+ * @param WP_Post|object $post Post.
+ * @return bool
+ */
+function wpbruecke_fcrm_is_draft_or_staged( $post ) {
+	if ( ! $post || empty( $post->ID ) ) {
+		return false;
+	}
+	if ( in_array( $post->post_status, array( 'draft', 'auto-draft', 'pending' ), true ) ) {
+		return true;
+	}
+	return (bool) get_post_meta( (int) $post->ID, '_wpbruecke_staged_for', true );
+}
+
+/**
+ * Check whether a Fluent Form row in the DB contains a required gdpr_agreement checkbox.
+ *
+ * @param int $form_id Form ID.
+ * @return bool
+ */
+function wpbruecke_fcrm_form_has_gdpr( $form_id ) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'fluentform_forms';
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	$raw = $wpdb->get_var( $wpdb->prepare( "SELECT form_fields FROM {$table} WHERE id = %d", (int) $form_id ) );
+	// phpcs:enable
+	if ( ! is_string( $raw ) || '' === $raw ) {
+		return false;
+	}
+	$decoded = json_decode( $raw, true );
+	if ( ! is_array( $decoded ) || empty( $decoded['fields'] ) || ! is_array( $decoded['fields'] ) ) {
+		return false;
+	}
+	foreach ( $decoded['fields'] as $field ) {
+		if ( is_array( $field ) && isset( $field['element'] ) && 'gdpr_agreement' === $field['element'] ) {
+			if ( ! empty( $field['settings']['validation_rules']['required']['value'] ) ) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Append a required gdpr_agreement field to a newly created Fluent Form and verify it is stored.
+ *
+ * @param int    $form_id     Form ID.
+ * @param string $gdpr_label  Field label.
+ * @param string $privacy_url Optional privacy policy URL.
+ * @return true|WP_Error
+ */
+function wpbruecke_fcrm_add_and_verify_gdpr( $form_id, $gdpr_label = '', $privacy_url = '' ) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'fluentform_forms';
+	// phpcs:disable WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	$raw = $wpdb->get_var( $wpdb->prepare( "SELECT form_fields FROM {$table} WHERE id = %d", (int) $form_id ) );
+	// phpcs:enable
+	$decoded = is_string( $raw ) ? json_decode( $raw, true ) : null;
+	if ( ! is_array( $decoded ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_gdpr_missing', __( 'Could not read form fields to add GDPR consent checkbox.', 'wpbruecke-connector' ), array( 'status' => 500 ) );
+	}
+	if ( empty( $decoded['fields'] ) || ! is_array( $decoded['fields'] ) ) {
+		$decoded['fields'] = array();
+	}
+	if ( ! wpbruecke_fcrm_form_has_gdpr( $form_id ) ) {
+		$label = '' !== trim( (string) $gdpr_label ) ? sanitize_text_field( (string) $gdpr_label ) : __( 'GDPR Agreement', 'wpbruecke-connector' );
+		$url   = '' !== trim( (string) $privacy_url ) ? esc_url_raw( (string) $privacy_url ) : ( function_exists( 'get_privacy_policy_url' ) ? get_privacy_policy_url() : '' );
+		$tnc   = $url
+			? sprintf(
+				/* translators: %s: privacy policy link */
+				__( 'I consent to receive newsletter emails and agree to the %s.', 'wpbruecke-connector' ),
+				'<a href="' . esc_url( $url ) . '" target="_blank" rel="noopener">' . esc_html__( 'Privacy Policy', 'wpbruecke-connector' ) . '</a>'
+			)
+			: __( 'I consent to receive newsletter emails and to have my email address stored for this purpose.', 'wpbruecke-connector' );
+		$decoded['fields'][] = array(
+			'index'          => count( $decoded['fields'] ),
+			'element'        => 'gdpr_agreement',
+			'attributes'     => array(
+				'type'  => 'checkbox',
+				'name'  => 'gdpr-agreement',
+				'value' => false,
+				'class' => 'ff_gdpr_field',
+			),
+			'settings'       => array(
+				'label'                  => $label,
+				'tnc_html'               => $tnc,
+				'admin_field_label'      => $label,
+				'has_checkbox'           => true,
+				'container_class'        => '',
+				'validation_rules'       => array(
+					'required' => array(
+						'value'   => true,
+						'message' => __( 'This field is required', 'wpbruecke-connector' ),
+					),
+				),
+				'required_field_message' => '',
+				'conditional_logics'     => array(),
+			),
+			'editor_options' => array(
+				'title'      => __( 'GDPR Agreement', 'wpbruecke-connector' ),
+				'icon_class' => 'ff-edit-gdpr',
+				'template'   => 'termsCheckbox',
+			),
+			'uniqElKey'      => 'el_wpb_gdpr_' . (int) $form_id,
+		);
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery
+		$wpdb->update(
+			$table,
+			array( 'form_fields' => wp_json_encode( $decoded ) ),
+			array( 'id' => (int) $form_id ),
+			array( '%s' ),
+			array( '%d' )
+		);
+		// phpcs:enable
+	}
+	if ( ! wpbruecke_fcrm_form_has_gdpr( $form_id ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_gdpr_missing', __( 'GDPR consent checkbox verification failed on the created signup form; nothing was embedded.', 'wpbruecke-connector' ), array( 'status' => 500 ) );
+	}
+	return true;
+}
+
+/**
+ * POST wpbruecke/v1/fluentcrm/signup-form: create a double-opt-in FluentCRM signup form via a
+ * hardcoded one-call lend of POST fluent-crm/v2/forms, add & verify GDPR consent, and optionally
+ * embed into a draft/staged copy and/or create a [fluentcrm_pref] draft preferences page.
+ *
+ * @param WP_REST_Request $request Request.
+ * @return WP_REST_Response|WP_Error
+ */
+function wpbruecke_rest_fcrm_signup_form( WP_REST_Request $request ) {
+	if ( ! defined( 'FLUENTFORM' ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_no_fluentform', __( 'Fluent Forms is required for FluentCRM signup forms.', 'wpbruecke-connector' ), array( 'status' => 409 ) );
+	}
+	$body = $request->get_json_params();
+	$body = is_array( $body ) ? $body : array();
+
+	// Refuse role options (F5).
+	$role_keys = array( 'role', 'roles', 'user_role', 'wp_role', 'create_wp_user', 'assign_role' );
+	foreach ( $role_keys as $rk ) {
+		if ( array_key_exists( $rk, $body ) && null !== $body[ $rk ] && '' !== $body[ $rk ] && false !== $body[ $rk ] ) {
+			return new WP_Error( 'wpbruecke_fcrm_role_option_forbidden', __( 'WordPress user role options are refused on newsletter signup forms.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+		}
+	}
+
+	// Force double_optin ON; refuse explicit false.
+	if ( array_key_exists( 'double_optin', $body ) && ! filter_var( $body['double_optin'], FILTER_VALIDATE_BOOLEAN ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_double_optin_required', __( 'double_optin is required and forced on for newsletter signup forms.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	}
+
+	$title       = isset( $body['title'] ) ? sanitize_text_field( (string) $body['title'] ) : '';
+	$template_id = isset( $body['template_id'] ) ? sanitize_key( (string) $body['template_id'] ) : 'simple_optin';
+	$list_id     = isset( $body['selected_list'] ) ? absint( $body['selected_list'] ) : 0;
+	$raw_tags    = isset( $body['selected_tags'] ) ? (array) $body['selected_tags'] : array();
+	$tag_ids     = array_values( array_filter( array_map( 'absint', $raw_tags ) ) );
+	if ( '' === $title || ! $list_id || empty( $tag_ids ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_bad_signup', __( 'signup-form requires title, selected_list and at least one selected_tags id.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	}
+	if ( ! in_array( $template_id, array( 'inline_subscribe', 'simple_optin', 'with_name_subscribe' ), true ) ) {
+		return new WP_Error( 'wpbruecke_fcrm_bad_signup', __( 'template_id must be inline_subscribe, simple_optin or with_name_subscribe.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	}
+
+	$embed_post_id = isset( $body['embed_post_id'] ) ? absint( $body['embed_post_id'] ) : 0;
+	$embed_mode    = isset( $body['embed_mode'] ) ? sanitize_key( (string) $body['embed_mode'] ) : 'block';
+	if ( $embed_post_id ) {
+		if ( ! current_user_can( 'edit_post', $embed_post_id ) ) {
+			return new WP_Error( 'wpbruecke_fcrm_forbidden', __( 'You cannot edit that embed post.', 'wpbruecke-connector' ), array( 'status' => 403 ) );
+		}
+		$epost = get_post( $embed_post_id );
+		if ( ! $epost || ! wpbruecke_fcrm_is_draft_or_staged( $epost ) ) {
+			return new WP_Error( 'wpbruecke_fcrm_embed_draft_only', __( 'Signup forms can only be embedded in a draft or staged copy, never directly on a published page.', 'wpbruecke-connector' ), array( 'status' => 409 ) );
+		}
+	}
+
+	$pref_post_id = isset( $body['preferences_post_id'] ) ? absint( $body['preferences_post_id'] ) : 0;
+	if ( $pref_post_id ) {
+		if ( ! current_user_can( 'edit_post', $pref_post_id ) ) {
+			return new WP_Error( 'wpbruecke_fcrm_forbidden', __( 'You cannot edit that preferences post.', 'wpbruecke-connector' ), array( 'status' => 403 ) );
+		}
+		$ppost = get_post( $pref_post_id );
+		if ( ! $ppost || ! wpbruecke_fcrm_is_draft_or_staged( $ppost ) ) {
+			return new WP_Error( 'wpbruecke_fcrm_embed_draft_only', __( 'Preferences shortcode can only be written into a draft or staged copy.', 'wpbruecke-connector' ), array( 'status' => 409 ) );
+		}
+	}
+
+	$created = wpbruecke_fcrm_lend_rest(
+		'/fluent-crm/v2/forms',
+		array(
+			'template_id'   => $template_id,
+			'title'         => $title,
+			'selected_list' => $list_id,
+			'selected_tags' => $tag_ids,
+			'double_optin'  => true,
+		),
+		array( 'fcrm_manage_forms' ),
+		true
+	);
+	if ( is_wp_error( $created ) ) {
+		return $created;
+	}
+	$form_id = isset( $created['created_form']['id'] ) ? (int) $created['created_form']['id'] : 0;
+	if ( ! $form_id ) {
+		return new WP_Error( 'wpbruecke_fcrm_create_failed', __( 'FluentCRM did not return a created form id.', 'wpbruecke-connector' ), array( 'status' => 500 ) );
+	}
+
+	// Add & verify GDPR consent checkbox BEFORE any embed (F5).
+	$gdpr_ok = wpbruecke_fcrm_add_and_verify_gdpr(
+		$form_id,
+		isset( $body['gdpr_label'] ) ? (string) $body['gdpr_label'] : '',
+		isset( $body['privacy_url'] ) ? (string) $body['privacy_url'] : ''
+	);
+	if ( is_wp_error( $gdpr_ok ) ) {
+		return $gdpr_ok;
+	}
+
+	$shortcode    = sprintf( '[fluentform id="%d"]', $form_id );
+	$block_markup = sprintf( '<!-- wp:fluentfom/guten-block {"formId":%d} /-->', $form_id );
+	$embed_info   = null;
+	if ( $embed_post_id ) {
+		$epost   = get_post( $embed_post_id );
+		$markup  = 'shortcode' === $embed_mode
+			? sprintf( '<!-- wp:shortcode -->%s<!-- /wp:shortcode -->', $shortcode )
+			: $block_markup;
+		$content = trim( (string) $epost->post_content . "\n\n" . $markup );
+		wp_update_post( array( 'ID' => $embed_post_id, 'post_content' => $content ) );
+		$embed_info = array(
+			'post_id'     => $embed_post_id,
+			'post_status' => $epost->post_status,
+			'mode'        => $embed_mode,
+			'markup'      => $markup,
+		);
+	}
+
+	$pref_info    = null;
+	$pref_snippet = '<!-- wp:shortcode -->[fluentcrm_pref]<!-- /wp:shortcode -->';
+	if ( $pref_post_id ) {
+		$ppost = get_post( $pref_post_id );
+		if ( false === strpos( (string) $ppost->post_content, '[fluentcrm_pref]' ) ) {
+			wp_update_post( array( 'ID' => $pref_post_id, 'post_content' => trim( (string) $ppost->post_content . "\n\n" . $pref_snippet ) ) );
+		}
+		$pref_info = array( 'post_id' => $pref_post_id, 'post_status' => $ppost->post_status, 'shortcode' => '[fluentcrm_pref]' );
+	} elseif ( ! empty( $body['create_preferences_draft'] ) ) {
+		$new_pref_id = wp_insert_post(
+			array(
+				'post_type'    => 'page',
+				'post_status'  => 'draft',
+				'post_title'   => __( 'Email Preferences', 'wpbruecke-connector' ),
+				'post_content' => $pref_snippet,
+			),
+			true
+		);
+		if ( ! is_wp_error( $new_pref_id ) && $new_pref_id ) {
+			$pref_info = array( 'post_id' => (int) $new_pref_id, 'post_status' => 'draft', 'shortcode' => '[fluentcrm_pref]' );
+		}
+	}
+
+	return rest_ensure_response(
+		array(
+			'ok'               => true,
+			'form_id'          => $form_id,
+			'title'            => $title,
+			'double_optin'     => true,
+			'gdpr_verified'    => true,
+			'selected_list'    => $list_id,
+			'selected_tags'    => $tag_ids,
+			'shortcode'        => $shortcode,
+			'block_markup'     => $block_markup,
+			'edit_url'         => admin_url( 'admin.php?page=fluent_forms&route=editor&form_id=' . $form_id ),
+			'embed'            => $embed_info,
+			'preferences_page' => $pref_info,
+		)
+	);
+}
+
+/**
+ * POST wpbruecke/v1/fluentcrm/list or /tag: create one list or tag via one-call lend of fcrm_manage_contact_cats.
+ *
+ * @param WP_REST_Request $request Request.
+ * @param string          $kind    list or tag.
+ * @return WP_REST_Response|WP_Error
+ */
+function wpbruecke_rest_fcrm_create_cat( WP_REST_Request $request, $kind ) {
+	$input = wpbruecke_fcrm_input( $request, array( 'title', 'slug', 'description' ) );
+	$title = isset( $input['title'] ) ? sanitize_text_field( (string) $input['title'] ) : '';
+	if ( '' === $title || strlen( $title ) > 192 ) {
+		return new WP_Error( 'wpbruecke_fcrm_bad_cat', __( 'title is required (max 192 characters).', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	}
+	$payload = array( 'title' => $title );
+	if ( ! empty( $input['slug'] ) ) {
+		$payload['slug'] = sanitize_title( (string) $input['slug'] );
+	}
+	if ( isset( $input['description'] ) && is_string( $input['description'] ) ) {
+		$payload['description'] = sanitize_textarea_field( $input['description'] );
+	}
+	$route = 'list' === $kind ? '/fluent-crm/v2/lists' : '/fluent-crm/v2/tags';
+	$res   = wpbruecke_fcrm_lend_rest( $route, $payload, array( 'fcrm_manage_contact_cats' ), false );
+	if ( is_wp_error( $res ) ) {
+		return $res;
+	}
+	$item = isset( $res['item'] ) ? $res['item'] : ( isset( $res['lists'] ) ? $res['lists'] : $res );
+	if ( is_object( $item ) ) {
+		$item = (array) $item;
+	}
+	return rest_ensure_response(
+		array(
+			'ok'          => true,
+			'kind'        => $kind,
+			'id'          => isset( $item['id'] ) ? (int) $item['id'] : null,
+			'title'       => isset( $item['title'] ) ? (string) $item['title'] : $title,
+			'slug'        => isset( $item['slug'] ) ? (string) $item['slug'] : '',
+			'description' => isset( $item['description'] ) ? (string) $item['description'] : '',
+			'sent'        => false,
+		)
+	);
+}
+
+/**
+ * Register v0.7 Track F FluentCRM routes (separate hook to preserve v0.5 route-count smoke).
+ */
+function wpbruecke_fcrm_v07_routes() {
+	register_rest_route(
+		'wpbruecke/v1',
+		'/fluentcrm/signup-form',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => 'wpbruecke_rest_fcrm_signup_form',
+			'permission_callback' => function () {
+				return wpbruecke_fcrm_box_open( 'signup_form' );
+			},
+		)
+	);
+	register_rest_route(
+		'wpbruecke/v1',
+		'/fluentcrm/list',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => function ( WP_REST_Request $request ) {
+				return wpbruecke_rest_fcrm_create_cat( $request, 'list' );
+			},
+			'permission_callback' => function () {
+				return wpbruecke_fcrm_box_open( 'contact_cats' );
+			},
+		)
+	);
+	register_rest_route(
+		'wpbruecke/v1',
+		'/fluentcrm/tag',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => function ( WP_REST_Request $request ) {
+				return wpbruecke_rest_fcrm_create_cat( $request, 'tag' );
+			},
+			'permission_callback' => function () {
+				return wpbruecke_fcrm_box_open( 'contact_cats' );
+			},
+		)
+	);
+}
+add_action( 'rest_api_init', 'wpbruecke_fcrm_v07_routes' );
+
 /* ------------------------------------------------------------------ the screen */
 
 /**
@@ -644,7 +1094,7 @@ function wpbruecke_fcrm_render() {
 		wp_die( esc_html__( 'Your WordPress user is not allowed to do this.', 'wpbruecke-connector' ) );
 	}
 	echo '<div class="wrap"><h1>' . esc_html__( 'WPBrücke FluentCRM', 'wpbruecke-connector' ) . '</h1>';
-	echo '<p>' . esc_html__( 'What Hermes may do in FluentCRM, for the WordPress user Hermes works as on this site. Only an administrator can change it.', 'wpbruecke-connector' ) . '</p>';
+	echo '<p>' . esc_html__( 'What Hermes can do in FluentCRM, for the WordPress user Hermes works as on this site. Only an administrator can change it.', 'wpbruecke-connector' ) . '</p>';
 	$notices = array(
 		'saved'            => array( 'success', __( 'Saved.', 'wpbruecke-connector' ) ),
 		'saved_no_address' => array( 'warning', __( 'Saved. "Send test emails" stays off until a valid address is saved.', 'wpbruecke-connector' ) ),
@@ -691,10 +1141,10 @@ function wpbruecke_fcrm_render() {
 		'send' => in_array( WPBRUECKE_FCRM_MANAGE, $perms, true ),
 	);
 	if ( null === $boxes ) {
-		$checked = array( 'view' => true, 'draft' => true, 'test' => false, 'send' => $holds['send'] );
+		$checked = array( 'view' => true, 'draft' => true, 'test' => false, 'send' => $holds['send'], 'signup_form' => false, 'contact_cats' => false );
 		echo '<div class="notice notice-info inline"><p>' . esc_html__( 'Not saved for this user yet: the boxes show the defaults, and Hermes does nothing in FluentCRM until you save.', 'wpbruecke-connector' ) . '</p></div>';
 	} else {
-		$checked = array( 'view' => $holds['view'], 'draft' => ! empty( $boxes['draft'] ), 'test' => ! empty( $boxes['test'] ), 'send' => $holds['send'] );
+		$checked = array( 'view' => $holds['view'], 'draft' => ! empty( $boxes['draft'] ), 'test' => ! empty( $boxes['test'] ), 'send' => $holds['send'], 'signup_form' => ! empty( $boxes['signup_form'] ), 'contact_cats' => ! empty( $boxes['contact_cats'] ) );
 	}
 	$now = function ( $held ) {
 		return $held ? __( 'FluentCRM now: granted', 'wpbruecke-connector' ) : __( 'FluentCRM now: not granted', 'wpbruecke-connector' );
@@ -705,10 +1155,12 @@ function wpbruecke_fcrm_render() {
 	wp_nonce_field( 'wpbruecke_fcrm_save_' . $user->ID );
 	echo '<table class="form-table" role="presentation"><tbody>';
 	$rows = array(
-		'view'  => array( __( 'View campaigns', 'wpbruecke-connector' ), __( 'Grants FluentCRM\'s "Read emails" permission (fcrm_read_emails).', 'wpbruecke-connector' ) . ' ' . $now( $holds['view'] ) ),
-		'draft' => array( __( 'Write draft campaigns', 'wpbruecke-connector' ), __( 'Hermes saves and previews draft campaigns through this connector; it cannot send them.', 'wpbruecke-connector' ) ),
-		'test'  => array( __( 'Send test emails, to the address below', 'wpbruecke-connector' ), __( 'Test copies go only to the address saved here; an address Hermes names is ignored.', 'wpbruecke-connector' ) ),
-		'send'  => array( __( 'Schedule and send campaigns', 'wpbruecke-connector' ), __( 'This grants FluentCRM\'s whole "Write and send emails" permission (fcrm_manage_emails), so anything that uses this user\'s password can send through FluentCRM; WPBrücke still asks with a card before each send it makes.', 'wpbruecke-connector' ) . ' ' . $now( $holds['send'] ) ),
+		'view'         => array( __( 'View campaigns', 'wpbruecke-connector' ), __( 'Grants FluentCRM\'s "Read emails" permission (fcrm_read_emails).', 'wpbruecke-connector' ) . ' ' . $now( $holds['view'] ) ),
+		'draft'        => array( __( 'Write draft campaigns', 'wpbruecke-connector' ), __( 'Hermes saves and previews draft campaigns through this connector; it cannot send them.', 'wpbruecke-connector' ) ),
+		'test'         => array( __( 'Send test emails, to the address below', 'wpbruecke-connector' ), __( 'Test copies go only to the address saved here; an address Hermes names is ignored.', 'wpbruecke-connector' ) ),
+		'send'         => array( __( 'Schedule and send campaigns', 'wpbruecke-connector' ), __( 'This grants FluentCRM\'s whole "Write and send emails" permission (fcrm_manage_emails), so anything that uses this user\'s password can send through FluentCRM; WPBrücke still asks with a card before each send it makes.', 'wpbruecke-connector' ) . ' ' . $now( $holds['send'] ) ),
+		'signup_form'  => array( __( 'Create newsletter signup forms', 'wpbruecke-connector' ), __( 'Lends fcrm_manage_forms for one signup form creation with double opt-in and GDPR checkbox forced on; embeds only in drafts or staged copies.', 'wpbruecke-connector' ) ),
+		'contact_cats' => array( __( 'Create lists and tags', 'wpbruecke-connector' ), __( 'Lends fcrm_manage_contact_cats for one list or tag creation, behind an approval card in Hermes; nothing is sent.', 'wpbruecke-connector' ) ),
 	);
 	foreach ( $rows as $key => $row ) {
 		echo '<tr><th scope="row">' . esc_html( $row[0] ) . '</th><td><label><input type="checkbox" name="wpb_' . esc_attr( $key ) . '" value="1"' . checked( $checked[ $key ], true, false ) . ' /> ' . esc_html( $row[1] ) . '</label></td></tr>';
@@ -736,10 +1188,12 @@ function wpbruecke_fcrm_handle_save() {
 		$code = wpbruecke_fcrm_save(
 			$user_id,
 			array(
-				'view'  => ! empty( $_POST['wpb_view'] ),
-				'draft' => ! empty( $_POST['wpb_draft'] ),
-				'test'  => ! empty( $_POST['wpb_test'] ),
-				'send'  => ! empty( $_POST['wpb_send'] ),
+				'view'         => ! empty( $_POST['wpb_view'] ),
+				'draft'        => ! empty( $_POST['wpb_draft'] ),
+				'test'         => ! empty( $_POST['wpb_test'] ),
+				'send'         => ! empty( $_POST['wpb_send'] ),
+				'signup_form'  => ! empty( $_POST['wpb_signup_form'] ),
+				'contact_cats' => ! empty( $_POST['wpb_contact_cats'] ),
 			),
 			isset( $_POST['wpb_test_to'] ) ? sanitize_email( wp_unslash( $_POST['wpb_test_to'] ) ) : ''
 		);

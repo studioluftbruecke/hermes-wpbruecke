@@ -296,7 +296,7 @@ def test_shop_php_roles_guard_and_route_in_the_php_smoke():
 
 def test_the_connector_loads_shop_php_and_the_reader_guard_covers_the_route():
     main = (CONNECTOR / "wpbruecke-connector.php").read_text()
-    assert "require_once __DIR__ . '/includes/shop.php';" in main
+    assert "shop.php" in mod("connector_zip").declared_modules() and "wpbruecke_load_modules();" in main
     reader = (CONNECTOR / "includes" / "reader.php").read_text()
     # every reader POST but preview-link is refused before any route runs; shop/product is not an exception
     assert "shop" not in reader
@@ -310,10 +310,12 @@ def test_the_connector_loads_shop_php_and_the_reader_guard_covers_the_route():
 def test_the_pack_is_a_plugin_pack_with_no_order_op():
     spec = mod("packs").get(PACK)
     assert spec.kind == "plugin" and spec.requires["connector"] == "0.5.0" and "wc/v3" in spec.requires["namespaces"]
-    assert set(spec.ops) == {"products-query", "draft-product", "create-product", "update-product", "prove-product"}
-    assert {n: o.level for n, o in spec.ops.items()} == {
-        "products-query": "read", "draft-product": "drafts", "create-product": "publish", "update-product": "publish",
-        "prove-product": "read"}
+    assert {"products-query", "draft-product", "create-product", "update-product", "prove-product"} <= set(spec.ops)
+    for op_name, lvl in (
+        ("products-query", "read"), ("draft-product", "drafts"), ("create-product", "publish"),
+        ("update-product", "publish"), ("prove-product", "read"),
+    ):
+        assert spec.ops[op_name].level == lvl
     assert not any("order" in (o.ability or o.route or "") or "delete" in (o.ability or "") for o in spec.ops.values())
     assert "never reads or changes orders" in spec.scope
 

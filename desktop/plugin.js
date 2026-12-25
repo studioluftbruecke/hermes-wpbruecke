@@ -48,7 +48,7 @@ const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const VIEWS = ['home', 'desk', 'seo', 'build', 'connect', 'settings', 'site']
 const LIMIT_LINE = 'Only the WordPress role holds against everything; anything with shell access on the Hermes host can read the stored password.'
 // The connector version this plugin ships (connector_zip.CONNECTOR_VERSION; a test holds them equal).
-const CONNECTOR_NEEDED = '0.5.0'
+const CONNECTOR_NEEDED = '0.7.0'
 const CONNECTOR_CLI = 'hermes wpbruecke connector-zip --out PATH'
 
 let pluginCtx = null
@@ -406,6 +406,9 @@ const useSeo = site => useRoute_(['seo', site], '/seo?site=' + enc(site), { enab
 // The write log is read only while the Activity disclosure is open (it stays in the background, A35).
 const useActivity = (site, open) => useRoute_(['activity', site], '/sites/' + enc(site) + '/activity', { enabled: Boolean(site) && open })
 const useBuilds = (site, enabled) => useRoute_(['build', site], '/build?site=' + enc(site), { enabled: Boolean(site) && enabled })
+const useChangeset = site => useRoute_(['changeset', site], '/sites/' + enc(site) + '/changeset', { enabled: Boolean(site) })
+const useCaptures = site => useRoute_(['captures', site], '/sites/' + enc(site) + '/captures', { enabled: Boolean(site) })
+const useCompare = site => useRoute_(['compare', site], '/sites/' + enc(site) + '/compare', { enabled: Boolean(site) })
 
 function useInvalidate() {
   const client = useQueryClient()
@@ -1342,18 +1345,24 @@ function useSitePatch(site) {
   return { save, saving, result }
 }
 
-function Step({ step, n, run, open, toggle }) {
+function Step({ step, n, run, open, toggle, sitePacks }) {
   const invalidate = useInvalidate()
   const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
   const [problem, setProblem] = useState(null)
   const gate = step.gate || {}
   const gateOpen = gate.who === 'you' && gate.state === 'open'
   const decide = async decision => {
+    if (decision === 'changes' && !String(note || '').trim()) {
+      setProblem('Asking for changes needs a short note saying what to change.')
+      return
+    }
     setBusy(true)
     setProblem(null)
     try {
-      const res = await rest('/build/' + enc(run.id) + '/gate', { method: 'POST', body: { step: step.key, decision, note: '' } })
+      const res = await rest('/build/' + enc(run.id) + '/gate', { method: 'POST', body: { step: step.key, decision, note: String(note || '').trim() } })
       if (res && res.ok === false) setProblem(res.message)
+      else setNote('')
       invalidate()
     } catch (error) {
       setProblem(error.message)
@@ -1364,6 +1373,7 @@ function Step({ step, n, run, open, toggle }) {
   const brand = run.brand || {}
   let content = null
   if (step.key === 'brief' && run.brief) content = el('span', {}, 'For ' + (run.brief.audience || 'the client') + '. Must have: ' + (run.brief.must_have || []).join(', ') + '. Tone: ' + (run.brief.tone || '—') + '.')
+  if (step.key === 'capture') content = el('span', { className: 'wpb-muted' }, 'Reference capture runs behind net_safety; see Capture & compare in the sidebar.')
   if (step.key === 'brand' && brand.colors) {
     content = el('div', { className: 'wpb-stack', style: { gap: 6 } },
       el('div', { className: 'wpb-swatches' }, brand.colors.map(c => el('div', { key: c.slug, className: 'wpb-swatch' },
@@ -1372,6 +1382,15 @@ function Step({ step, n, run, open, toggle }) {
       brand.fonts ? el('span', { className: 'wpb-muted' }, 'Fonts: ' + (brand.fonts.headings || '—') + ' for headings, ' + (brand.fonts.body || '—') + ' for text') : null)
   }
   if (step.key === 'sitemap' && run.sitemap) content = el('span', {}, run.sitemap.map(p => p.title).join(' · '))
+  if (step.key === 'site_parts') content = el('span', { className: 'wpb-muted' }, 'Header, footer, menus, GeneratePress Elements, identity, reading and site_general are staged in the site change set for one admin Apply.')
+  if (step.key === 'blog') content = el('span', { className: 'wpb-muted' }, 'Optional blog archive page and first post written as drafts.')
+  if (step.key === 'features') {
+    const stepPacks = Array.isArray(step.packs) && step.packs.length ? step.packs : Object.keys(sitePacks || {}).filter(k => k !== 'generatepress' && sitePacks[k])
+    content = el('div', { className: 'wpb-rights', 'data-test': 'features-packs' },
+      stepPacks.length
+        ? stepPacks.map(pid => el(Badge, { key: pid, tone: 'good' }, pid))
+        : el('span', { className: 'wpb-muted wpb-small' }, 'No extra feature packs switched on for this site.'))
+  }
   return el('div', { className: 'wpb-step wpb-step-' + step.state, 'data-test': 'step', 'data-step': step.key },
     el('span', { className: 'wpb-num' }, step.state === 'done' ? el(Codicon, { name: 'check', size: '0.85rem' }) : String(n)),
     el('div', { className: 'wpb-sbody' },
@@ -1383,15 +1402,89 @@ function Step({ step, n, run, open, toggle }) {
         content,
         el('div', { className: 'wpb-gate' },
           el('span', { className: 'wpb-g' }, 'gate'), el(Who, { who: gate.who }),
-          el('span', { style: { flex: '1 1 160px' } }, gate.state === 'passed' ? 'passed' + (gate.note ? ': ' + gate.note : '') : gate.note || (gate.state === 'open' ? 'Waiting for your decision.' : 'Later.')),
-          gateOpen ? el('span', { className: 'wpb-actions' },
-            el(Btn, { kind: 'primary', onClick: () => decide('pass'), disabled: busy, test: 'gate-pass' }, 'Pass gate'),
-            el(Btn, { onClick: () => decide('changes'), disabled: busy }, 'Ask for changes')) : null),
+          el('span', { style: { flex: '1 1 160px' } }, gate.state === 'passed' ? (gate.auto ? 'auto-passed' : 'passed') + (gate.note ? ': ' + gate.note : '') : gate.note || (gate.state === 'open' ? 'Waiting for your decision.' : 'Later.')),
+          gateOpen ? el('div', { className: 'wpb-stack', style: { gap: 6, width: '100%' } },
+            el(Input, { value: note, onChange: e => setNote(e && e.target ? e.target.value : ''), placeholder: 'Note (required to ask for changes)', 'aria-label': 'Gate note', 'data-test': 'gate-note' }),
+            el('span', { className: 'wpb-actions' },
+              el(Btn, { kind: 'primary', onClick: () => decide('pass'), disabled: busy, test: 'gate-pass' }, 'Pass gate'),
+              el(Btn, { onClick: () => decide('changes'), disabled: busy, test: 'gate-changes' }, 'Ask for changes'))) : null),
         problem ? el('div', { className: 'wpb-notice wpb-bad' }, problem) : null) : null))
 }
 
-function BuildRun({ run, siteRow }) {
-  const firstOpen = (run.steps || []).findIndex(s => s.state !== 'done')
+const OP_TONE = { staged: 'warn', applied: 'good', failed: 'bad', conflict: 'bad', discarded: null }
+
+function ChangesetPanel({ site, q }) {
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewErr, setPreviewErr] = useState(null)
+  const [previewUrl, setPreviewUrl] = useState(null)
+  const data = q.data
+  const ops = (data && data.ops) || []
+  const reviewUrl = data && data.review_url
+  const activePreview = previewUrl || (data && data.preview_url)
+  const openPreview = async () => {
+    if (activePreview) {
+      openExternal(activePreview)
+      return
+    }
+    setPreviewBusy(true)
+    setPreviewErr(null)
+    try {
+      const res = await rest('/sites/' + enc(site) + '/changeset/preview', { method: 'POST', body: { path: '/' } })
+      if (res && res.ok !== false && res.url) {
+        setPreviewUrl(res.url)
+        openExternal(res.url)
+      } else {
+        setPreviewErr((res && res.message) || 'Could not create preview link.')
+      }
+    } catch (error) {
+      setPreviewErr(error.message)
+    } finally {
+      setPreviewBusy(false)
+    }
+  }
+  return el('div', { className: 'wpb-panel wpb-side', 'data-test': 'changeset-panel' },
+    el('h2', { className: 'wpb-h2' }, 'Site change set'),
+    el('div', { style: { padding: '0 14px 12px' }, className: 'wpb-stack' },
+      q.isLoading ? el('span', { className: 'wpb-xs wpb-muted' }, 'Reading change set…')
+        : q.isError ? el('span', { className: 'wpb-xs wpb-muted' }, 'Change set could not load.')
+          : data && data.supported === false ? el('span', { className: 'wpb-xs wpb-muted' }, data.note || 'Update the connector to 0.6.0 for site change sets.')
+            : ops.length === 0 ? el('span', { className: 'wpb-xs wpb-muted' }, 'No staged site changes.')
+              : el('div', { className: 'wpb-stack', style: { gap: 6 } },
+                ops.map(op => el('div', { key: op.id || op.kind + ':' + op.key, className: 'wpb-stack', style: { gap: 2, borderBottom: '1px solid var(--wpb-line)', paddingBottom: 6 }, 'data-test': 'changeset-op' },
+                  el('div', { className: 'wpb-actions', style: { justifyContent: 'space-between' } },
+                    el('span', { className: 'wpb-small' }, op.words || (op.kind + (op.key ? ' · ' + op.key : ''))),
+                    el(Badge, { tone: OP_TONE[op.state] || null }, op.state || 'staged')),
+                  el('span', { className: 'wpb-xs wpb-muted wpb-mono' }, op.kind + (op.key ? ' · ' + op.key : '') + (Array.isArray(op.needs) && op.needs.length ? ' · needs ' + op.needs.join(', ') : ''))))),
+      ops.length > 0 ? el('div', { className: 'wpb-actions' },
+        el(Btn, { onClick: openPreview, disabled: previewBusy, ext: true, test: 'changeset-preview' }, previewBusy ? 'Opening preview…' : 'Preview staged'),
+        reviewUrl ? el(Btn, { kind: 'primary', onClick: () => openExternal(reviewUrl), ext: true, test: 'changeset-review' }, 'Review & Apply') : null) : null,
+      previewErr ? el('div', { className: 'wpb-notice wpb-bad' }, previewErr) : null))
+}
+
+function CaptureComparePanel({ capturesQ, compareQ }) {
+  const captures = (capturesQ.data && capturesQ.data.captures) || []
+  const compares = (compareQ.data && compareQ.data.compares) || []
+  if (!captures.length && !compares.length) return null
+  return el('div', { className: 'wpb-panel wpb-side', 'data-test': 'capture-compare-panel' },
+    el('h2', { className: 'wpb-h2' }, 'Capture & compare'),
+    el('div', { style: { padding: '0 14px 12px' }, className: 'wpb-stack' },
+      captures.map(c => el('div', { key: c.id, className: 'wpb-stack', style: { gap: 2 }, 'data-test': 'capture-row' },
+        el('span', { className: 'wpb-small' }, el('b', {}, host_(c.url) || c.url), ' ', el(Badge, {}, c.mode === 'migrate_own' ? 'migrate own' : 'reference')),
+        el('span', { className: 'wpb-xs wpb-muted' }, String(c.sections_count || 0) + ' sections · ' + String(c.images_count || 0) + ' images' + (c.cookie_wall_detected ? ' · cookie wall seen' : '')))),
+      compares.map(cmp => {
+        const pw = (cmp.compare && cmp.compare.per_width) || {}
+        const scores = Object.keys(pw).sort((a, b) => Number(b) - Number(a)).map(w => {
+          const sc = pw[w] && typeof pw[w].score === 'number' ? Math.round(pw[w].score * 100) + '%' : '—'
+          return w + 'px ' + sc
+        })
+        return el('div', { key: cmp.proof_id, className: 'wpb-stack', style: { gap: 2, borderTop: '1px solid var(--wpb-line)', paddingTop: 6 }, 'data-test': 'compare-row' },
+          el('span', { className: 'wpb-small' }, 'Compare vs ' + (host_(cmp.reference_url) || cmp.reference_url)),
+          scores.length ? el('span', { className: 'wpb-xs wpb-mono' }, scores.join(' · ')) : null)
+      })))
+}
+
+function BuildRun({ run, siteRow, siteData, patch, changesetQ, capturesQ, compareQ }) {
+  const firstOpen = Math.max(0, (run.steps || []).findIndex(s => s.state !== 'done'))
   const [open, setOpen] = useState(() => new Set([firstOpen]))
   const toggle = i => {
     const next = new Set(open)
@@ -1399,48 +1492,73 @@ function BuildRun({ run, siteRow }) {
     else next.add(i)
     setOpen(next)
   }
-  const now = (run.steps || [])[firstOpen]
+  const nowIdx = (run.steps || []).findIndex(s => s.state !== 'done')
+  const now = nowIdx >= 0 ? run.steps[nowIdx] : null
+  const gates = (siteData && siteData.build && siteData.build.gates) || (siteRow && siteRow.build_gates) || 'person'
+  const sitePacks = (siteData && siteData.packs) || {}
   return el('div', { className: 'wpb-grid2', 'data-test': 'build-run' },
-    el('div', {}, (run.steps || []).map((s, i) => el(Step, { key: s.key, step: s, n: i + 1, run, open: open.has(i), toggle: () => toggle(i) }))),
-    el('aside', { className: 'wpb-panel wpb-side' },
-      el('h2', { className: 'wpb-h2' }, 'Run: ' + ((run.brief && run.brief.name) || run.id)),
-      el('div', { style: { padding: '0 14px 12px' } },
-        el('dl', { className: 'wpb-kv' },
-          el('dt', {}, 'Site'), el('dd', {}, siteRow ? host_(siteRow.url) : run.site),
-          el('dt', {}, 'Blocks'), el('dd', {}, run.mode === 'core' ? 'WordPress core blocks' : 'GenerateBlocks'),
-          el('dt', {}, 'Pages'), el('dd', {}, String((run.pages || []).length) + ' on the desk'),
-          el('dt', {}, 'Now'), el('dd', {}, now ? 'Step ' + (firstOpen + 1) + ', ' + now.label : 'handed off'),
-          el('dt', {}, 'Updated'), el('dd', {}, ago(run.updated_at)))),
-      el('div', { className: 'wpb-side-note' }, el(Who, { who: 'hermes' }), ' builds and proves · ', el(Who, { who: 'you' }), ' pass gates, publish · ', el(Who, { who: 'client' }), ' answers, edits later'),
-      el('div', { className: 'wpb-side-note' }, 'Every page is plain blocks. The client edits it in the normal block editor; nothing depends on WPBrücke staying installed.')))
+    el('div', {}, (run.steps || []).map((s, i) => el(Step, { key: s.key, step: s, n: i + 1, run, open: open.has(i), toggle: () => toggle(i), sitePacks }))),
+    el('div', { className: 'wpb-stack' },
+      el('aside', { className: 'wpb-panel wpb-side' },
+        el('h2', { className: 'wpb-h2' }, 'Run: ' + ((run.brief && run.brief.name) || run.id)),
+        el('div', { style: { padding: '0 14px 12px' } },
+          el('dl', { className: 'wpb-kv' },
+            el('dt', {}, 'Site'), el('dd', {}, siteRow ? host_(siteRow.url) : run.site),
+            el('dt', {}, 'Blocks'), el('dd', {}, run.mode === 'core' ? 'WordPress core blocks' : 'GenerateBlocks'),
+            el('dt', {}, 'Pages'), el('dd', {}, String((run.pages || []).length) + ' on the desk'),
+            el('dt', {}, 'Now'), el('dd', {}, now ? 'Step ' + (nowIdx + 1) + ', ' + now.label : 'handed off'),
+            el('dt', {}, 'Gates'), el('dd', {}, gates),
+            el('dt', {}, 'Updated'), el('dd', {}, ago(run.updated_at)))),
+        el('div', { style: { padding: '0 14px 12px' }, className: 'wpb-stack' },
+          el(SwitchDisplay, { on: gates === 'automatic', busy: patch.saving, onClick: () => patch.save({ build: { gates: gates === 'automatic' ? 'person' : 'automatic' } }), label: 'Automatic build gates (auto-pass run checkpoints; Apply & publish still require your click)', test: 'build-gates-switch' }),
+          patch.result ? el('span', { className: 'wpb-xs ' + (patch.result.ok ? 'wpb-muted' : '') }, patch.result.message) : null),
+        el('div', { className: 'wpb-side-note' }, el(Who, { who: 'hermes' }), ' builds and proves · ', el(Who, { who: 'you' }), ' pass gates, publish · ', el(Who, { who: 'client' }), ' answers, edits later'),
+        el('div', { className: 'wpb-side-note' }, 'Every page is plain blocks. The client edits it in the normal block editor; nothing depends on WPBrücke staying installed.')),
+      el(ChangesetPanel, { site: run.site, q: changesetQ }),
+      el(CaptureComparePanel, { capturesQ, compareQ })))
 }
 
 function BuildView({ site, siteRow, sites, go }) {
   const s = useSite(site)
-  const packOn = Boolean(s.data && s.data.site && s.data.site.packs && s.data.site.packs.generatepress)
+  const siteData = (s.data && s.data.site) || null
+  const packOn = Boolean(siteData && siteData.packs && siteData.packs.generatepress)
   const b = useBuilds(site, packOn)
+  const changesetQ = useChangeset(site)
+  const capturesQ = useCaptures(site)
+  const compareQ = useCompare(site)
   const patch = useSitePatch(site)
-  const head = el('div', { className: 'wpb-lede' }, el('h2', { className: 'wpb-h2' }, 'Build run: from brief to handoff'),
-    el('p', {}, 'Part of the optional GeneratePress pack. Works with GeneratePress and GenerateBlocks from wordpress.org.'),
+  const [selectedRunId, setSelectedRunId] = useState('')
+  const head = el('div', { className: 'wpb-lede' }, el('h2', { className: 'wpb-h2' }, 'Build run & site change set'),
+    el('p', {}, 'Build runs use the optional GeneratePress pack; site change sets and captures work on any connected site.'),
     el(SitePicker, { sites, value: site, onChange: x => go({ view: 'build', site: x }) }))
   const guard = guardData(s, 'This site')
   if (guard) return el('div', {}, head, guard)
   if (!packOn) {
-    return el('div', { 'data-test': 'build' }, head,
-      el('div', { className: 'wpb-panel wpb-empty', 'data-test': 'pack-off' },
-        el('b', {}, 'The GeneratePress pack is off for ' + (siteRow ? siteRow.label : site)),
-        el('span', { className: 'wpb-muted wpb-small' }, 'Turn it on to build client sites as GenerateBlocks pages that clients keep editing in WordPress. Everything else in WPBrücke works without it.'),
-        el(SwitchDisplay, { on: false, busy: patch.saving, label: 'GeneratePress pack', onClick: () => patch.save({ packs: { generatepress: true } }), test: 'pack-switch' }),
-        patch.result ? el('span', { className: 'wpb-xs ' + (patch.result.ok ? 'wpb-muted' : '') }, patch.result.message) : null))
+    return el('div', { 'data-test': 'build', className: 'wpb-stack' }, head,
+      el('div', { className: 'wpb-grid2' },
+        el('div', { className: 'wpb-panel wpb-empty', 'data-test': 'pack-off' },
+          el('b', {}, 'The GeneratePress pack is off for ' + (siteRow ? siteRow.label : site)),
+          el('span', { className: 'wpb-muted wpb-small' }, 'Turn it on to build client sites as GenerateBlocks pages that clients keep editing in WordPress. Site change sets and captures still work below.'),
+          el(SwitchDisplay, { on: false, busy: patch.saving, label: 'GeneratePress pack', onClick: () => patch.save({ packs: { generatepress: true } }), test: 'pack-switch' }),
+          patch.result ? el('span', { className: 'wpb-xs ' + (patch.result.ok ? 'wpb-muted' : '') }, patch.result.message) : null),
+        el('div', { className: 'wpb-stack' },
+          el(ChangesetPanel, { site, q: changesetQ }),
+          el(CaptureComparePanel, { capturesQ, compareQ }))))
   }
-  const runs = (b.data && b.data.runs) || []
-  const run = [...runs].sort((x, y) => String(y.updated_at).localeCompare(String(x.updated_at)))[0]
-  return el('div', { 'data-test': 'build' }, head,
+  const runs = [...((b.data && b.data.runs) || [])].sort((x, y) => String(y.updated_at).localeCompare(String(x.updated_at)))
+  const run = runs.find(r => r.id === selectedRunId) || runs[0] || null
+  return el('div', { 'data-test': 'build', className: 'wpb-stack' }, head,
+    runs.length > 1 ? el('div', { className: 'wpb-actions', 'data-test': 'run-list' },
+      runs.map(r => el(Btn, { key: r.id, kind: run && r.id === run.id ? 'primary' : null, onClick: () => setSelectedRunId(r.id), test: 'run-select' }, (r.brief && r.brief.name) || r.id))) : null,
     b.isLoading ? el(Loading, {}) : b.isError ? el(QueryProblem, { q: b, what: 'The build runs' })
-      : run ? el(BuildRun, { run, siteRow })
-        : el('div', { className: 'wpb-panel wpb-empty' }, el('b', {}, 'No build run yet'),
-          el('span', { className: 'wpb-muted wpb-small' }, 'Start one in a chat with a short brief: who the site is for, what it must have, the tone.'),
-          el(Btn, { kind: 'primary', onClick: () => draftInChat('Start a GeneratePress build run for @wp:' + site + '. Brief: ') }, 'Start a build run with Hermes')))
+      : run ? el(BuildRun, { key: run.id, run, siteRow, siteData, patch, changesetQ, capturesQ, compareQ })
+        : el('div', { className: 'wpb-grid2' },
+          el('div', { className: 'wpb-panel wpb-empty' }, el('b', {}, 'No build run yet'),
+            el('span', { className: 'wpb-muted wpb-small' }, 'Start one in a chat with a short brief: who the site is for, what it must have, the tone.'),
+            el(Btn, { kind: 'primary', onClick: () => draftInChat('Start a GeneratePress build run for @wp:' + site + '. Brief: ') }, 'Start a build run with Hermes')),
+          el('div', { className: 'wpb-stack' },
+            el(ChangesetPanel, { site, q: changesetQ }),
+            el(CaptureComparePanel, { capturesQ, compareQ }))))
 }
 
 // ── Connections: Site N groups in Hermes' settings form (contract §§ 9 to 13) ───────────────────
@@ -2134,9 +2252,32 @@ function SettingsView({ site, siteRow, sites, go, compact }) {
                   : null))
               : el('span', { className: 'wpb-small wpb-muted' }, 'None yet. Ask Hermes for one in a chat.'),
             el('span', { className: 'wpb-xs wpb-muted' }, publishLevel ? 'A run publishes only when its switch is on.' : 'Runs write drafts. Publishing from a run needs the Publish level.'))),
-        el('div', { className: 'wpb-set' }, el('div', { className: 'wpb-lbl' }, el('b', {}, 'Packs'), el('span', {}, 'Optional depth for one theme')),
+        el('div', { className: 'wpb-set', 'data-test': 'packs' }, el('div', { className: 'wpb-lbl' }, el('b', {}, 'Packs'), el('span', {}, 'Optional depth per theme or plugin')),
           el('div', { className: 'wpb-stack', style: { gap: 6 } },
-            el(SwitchDisplay, { on: Boolean(s.packs && s.packs.generatepress), busy: patch.saving, onClick: () => patch.save({ packs: { generatepress: !(s.packs && s.packs.generatepress) } }), label: 'GeneratePress pack: build runs, GenerateBlocks pages, colours and fonts', test: 'pack' }))),
+            (Array.isArray(q.data.pack_specs) && q.data.pack_specs.length
+              ? q.data.pack_specs
+              : Object.keys((s.packs && typeof s.packs === 'object' ? s.packs : { generatepress: false })).sort().map(pid => ({ id: pid, label: pid, scope: '', on: Boolean(s.packs && s.packs[pid]) }))
+            ).map(p => {
+              const on = Boolean(s.packs && s.packs[p.id])
+              const extra = p.needs ? ' (' + p.needs + ')' : p.detected ? ' · detected' : ''
+              return el(SwitchDisplay, {
+                key: p.id,
+                on,
+                busy: patch.saving,
+                onClick: () => patch.save({ packs: { [p.id]: !on } }),
+                label: (p.label || p.id) + (p.scope ? ': ' + p.scope : '') + extra,
+                test: 'pack-' + p.id
+              })
+            }))),
+        el('div', { className: 'wpb-set', 'data-test': 'build-gates' }, el('div', { className: 'wpb-lbl' }, el('b', {}, 'Build gates'), el('span', {}, 'Person-only setting')),
+          el('div', { className: 'wpb-stack', style: { gap: 6 } },
+            el(SwitchDisplay, {
+              on: ((s.build && s.build.gates) || 'person') === 'automatic',
+              busy: patch.saving,
+              onClick: () => patch.save({ build: { gates: ((s.build && s.build.gates) || 'person') === 'automatic' ? 'person' : 'automatic' } }),
+              label: 'Automatic build gates: auto-pass run checkpoints with desk notes (Apply and publish still need your click)',
+              test: 'build-gates-switch'
+            }))),
         el('div', { className: 'wpb-set' }, el('div', { className: 'wpb-lbl' }, el('b', {}, 'Connections'), el('span', {}, 'All optional')),
           el('div', { className: 'wpb-stack wpb-small', style: { gap: 6 } },
             el('span', { 'data-test': 'connector-line' }, 'WPBrücke connector ', el(ConnectorBadge, { state: cstate, version: connector && connector.version }), ' ',

@@ -193,6 +193,26 @@ def site_activity(site_id: str) -> JSONResponse:
     return _reply(_api().site_activity(_rt(), site_id))
 
 
+@router.get("/sites/{site_id}/changeset")
+def site_changeset(site_id: str) -> JSONResponse:
+    return _reply(_api().site_changeset(_rt(), site_id))
+
+
+@router.post("/sites/{site_id}/changeset/preview")
+def site_changeset_preview(site_id: str, body: dict = Body(default={})) -> JSONResponse:
+    return _reply(_api().site_changeset_preview(_rt(), site_id, body))
+
+
+@router.get("/sites/{site_id}/captures")
+def site_captures(site_id: str) -> JSONResponse:
+    return _reply(_api().site_captures(_rt(), site_id))
+
+
+@router.get("/sites/{site_id}/compare")
+def site_compare(site_id: str) -> JSONResponse:
+    return _reply(_api().site_compare(_rt(), site_id))
+
+
 @router.get("/desk")
 def desk(site: str = Query(""), kind: str = Query("")) -> JSONResponse:
     return _reply(_api().desk_list(_rt(), site, kind))

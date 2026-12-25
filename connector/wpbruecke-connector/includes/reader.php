@@ -265,3 +265,47 @@ function wpbruecke_reader_xmlrpc_call( $method, $args = null, $server = null ) {
 	wp_die( esc_html( wpbruecke_reader_refusal_message() ), '', array( 'response' => 403 ) );
 }
 add_action( 'xmlrpc_call', 'wpbruecke_reader_xmlrpc_call', 0, 3 );
+
+/**
+ * Recursively redact any secret-looking keys in a REST GET payload served to a reader user (R51).
+ *
+ * @param mixed $data Response data.
+ * @return mixed
+ */
+function wpbruecke_reader_redact_data( $data ) {
+	if ( ! is_array( $data ) ) {
+		return $data;
+	}
+	foreach ( $data as $k => $v ) {
+		if ( is_string( $k ) && preg_match( '/(password|passwd|secret|api_key|apikey|license_key|licence_key|webhook_url|private_key|smtp_pass)/i', $k ) ) {
+			$data[ $k ] = '[redacted]';
+		} elseif ( is_array( $v ) ) {
+			$data[ $k ] = wpbruecke_reader_redact_data( $v );
+		}
+	}
+	return $data;
+}
+
+/**
+ * Defense-in-depth: scrub secret-named fields on WPBrücke REST GET responses for the reader role (R51).
+ *
+ * @param WP_HTTP_Response $response Response.
+ * @param WP_REST_Server   $server   Server.
+ * @param WP_REST_Request  $request  Request.
+ * @return WP_HTTP_Response
+ */
+function wpbruecke_reader_rest_post_dispatch( $response, $server, $request ) {
+	unset( $server );
+	if ( ! wpbruecke_is_reader( get_current_user_id() ) ) {
+		return $response;
+	}
+	$route = (string) $request->get_route();
+	if ( 0 !== strpos( $route, '/wpbruecke/' ) ) {
+		return $response;
+	}
+	if ( $response instanceof WP_REST_Response ) {
+		$response->set_data( wpbruecke_reader_redact_data( $response->get_data() ) );
+	}
+	return $response;
+}
+add_filter( 'rest_post_dispatch', 'wpbruecke_reader_rest_post_dispatch', 99, 3 );

@@ -183,7 +183,8 @@ def stop_reason(access: Optional[dict], live: Live) -> str:
             return ("the user has no role on the site any more; the WPBrücke connector removes the reader role "
                     "while it is deactivated")
         return "the user has no role on this site any more"
-    return access_mod.stop_reason(access, live.level, (live.caps_fp, live.caps_fp_legacy)) or "the user's rights changed"
+    return (access_mod.stop_reason(access, live.level, (live.caps_fp, live.caps_fp_legacy), live_caps=live.caps)
+            or "the user's rights changed")
 
 
 def standing(rt: Any, site: dict, refresh: bool = False, max_age: float = READ_TTL_S) -> Standing:

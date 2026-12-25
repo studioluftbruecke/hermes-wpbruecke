@@ -133,8 +133,9 @@ def register(ctx) -> None:
                  "tools.draft", "tools.desk", "tick", "api", "tools.proof", "tools.seo", "tools.build",
                  "proof.checks", "proof.diff", "proof.runner", "seo.post", "seo.site", "seo.fields", "packs", "builders",
                  "packs.generatepress.blocks", "packs.generatepress.build", "redact", "activity", "abilities",
-                 "tools.pack", "packs.woocommerce.design", "packs.woocommerce.pack",
-                 "packs.fluentcrm.pack"):
+                 "tools.pack", "packs.woocommerce.design", "packs.woocommerce.pack", "packs.woocommerce.kinds",
+                 "packs.fluentcrm.pack", "packs.fluentforms.pack", "packs.fluentbooking.pack", "packs.events.pack",
+                 "changeset", "tools.changeset", "net_safety", "legal", "proof.capture", "proof.compare"):
         _mod(name)  # a broken install fails at load, not at the first call
 
     def get_setting(key: str, default: Any = None) -> Any:
@@ -287,6 +288,8 @@ def _log_refusal(rt, tool: str, args: dict, run, d: dict) -> None:
         _mod("tools.build").log_brand(rt, args, out, "refused")
     elif tool == "wp_pack":
         _mod("tools.pack").log_run(rt, args, out, "refused")
+    elif tool == "wp_changeset":
+        _mod("tools.changeset").log_call(rt, args, out, "refused")
     else:
         _mod("tools.draft").log_write(rt, tool, args, out, {}, "refused", automation_run=_run_lane(run))
 
@@ -452,7 +455,9 @@ def _register_writes(ctx, get_setting: SettingGetter, data_dir: Any) -> None:
     specs = _gate_specs(get_setting, data_dir)
     ctx.register_hook("pre_tool_call", hooks.make_gate(specs, run_context, profile.enabled_here))
     ctx.register_hook("post_approval_response", hooks.make_observer())
-    ctx.register_hook("pre_tool_call", hooks.make_settings_guard(run_context, profile.enabled_here, profile.current_home))
+    ctx.register_hook("pre_tool_call", hooks.make_settings_guard(
+        run_context, profile.enabled_here, profile.current_home,
+        session_cwd=getattr(ctx, "session_cwd", None), get_secret=_default_secret))
     draft, desk = _mod("tools.draft"), _mod("tools.desk")
     ctx.register_tool(name="wp_draft", toolset=TOOLSET, schema=draft.SCHEMA,
                       handler=make_draft_handler(get_setting, data_dir, run_context),
@@ -462,6 +467,7 @@ def _register_writes(ctx, get_setting: SettingGetter, data_dir: Any) -> None:
                       emoji=EMOJI)
     _register_proof_seo_build(ctx, get_setting, data_dir, run_context)
     _register_pack(ctx, get_setting, data_dir, run_context)
+    _register_changeset(ctx, get_setting, data_dir, run_context)
 
 
 # --- M5, M6, M9: proof, SEO, the GeneratePress pack ---------------------------------------------------
@@ -532,7 +538,8 @@ def make_build_handler(get_setting: SettingGetter, data_dir: Any, run_context, g
             rt = make_runtime(get_setting, data_dir, get_secret, **kw)
             run = run_context()
             approved_brand = False
-            if args.get("action") == "set_brand":
+            act = str(args.get("action") or "")
+            if act in ("set_brand", "page_layout", "legal_skeletons") or (act == "pattern" and str(args.get("subaction") or "list") != "list"):
                 d = decide_build(rt, args, run)
                 key = tickets.key("wp_build", kwargs.get("session_id"), args)
                 if d["verdict"] == "block":
@@ -555,30 +562,39 @@ def decide_seo(rt, args: dict, run) -> dict:
 
 
 def decide_build(rt, args: dict, run) -> dict:
-    if args.get("action") == "build_page":
+    act = str(args.get("action") or "")
+    if act == "build_page":
         try:
             draft_args = _mod("tools.build").draft_args(rt, args)
         except ValueError as e:
-            return _log_block(rt, "wp_build", args, run, {"verdict": "block", "code": "bad_args", "message": str(e)})
+            code = getattr(e, "code", None) or "bad_args"
+            return _log_block(rt, "wp_build", args, run, {"verdict": "block", "code": code, "message": str(e)})
+        return decide_draft(rt, draft_args, run, tool="wp_build")
+    if act == "edit_page":
+        try:
+            draft_args = _mod("tools.build").edit_draft_args(rt, args)
+        except ValueError as e:
+            code = getattr(e, "code", None) or "bad_args"
+            return _log_block(rt, "wp_build", args, run, {"verdict": "block", "code": code, "message": str(e)})
         return decide_draft(rt, draft_args, run, tool="wp_build")
     return _log_block(rt, "wp_build", args, run, _decide_brand(rt, args, run))
 
 
 def _decide_brand(rt, args: dict, run) -> dict:
     build = _mod("tools.build")
+    act = str(args.get("action") or "")
+    require_gp = act != "legal_skeletons"
     try:
-        site = build._load(rt, str(args.get("run") or ""))["site"]
-    except ValueError as e:
-        return {"verdict": "block", "code": "bad_args", "message": str(e)}
+        site_file, _ = build.resolve_site_and_run(rt, args, require_gp=require_gp)
+    except Exception as e:
+        code = getattr(e, "code", None) or ("not_found" if type(e).__name__ == "NotFound" else "bad_args")
+        return {"verdict": "block", "code": code, "message": str(e)}
     reason = run.unattended_reason()
     if reason:
         return {"verdict": "block", "code": "unattended",
-                "message": f"Staging brand colours needs a person, and {reason}. Nothing was sent."}
-    try:
-        site_file = rt.site(site)
-    except Exception as e:
-        return {"verdict": "block", "code": "not_found", "message": str(e)}
-    refusal = rt.require(site_file, "build_write")
+                "message": f"wp_build {act} needs a person, and {reason}. Nothing was sent."}
+    needed = "draft_create" if act == "legal_skeletons" else "build_write"
+    refusal = rt.require(site_file, needed)
     if refusal is not None:
         return {"verdict": "block", "code": refusal.code, "message": refusal.message}
     return {"verdict": "allow"}
@@ -590,7 +606,7 @@ def _register_proof_seo_build(ctx, get_setting: SettingGetter, data_dir: Any, ru
     def rt():
         return make_runtime(get_setting, data_dir)
     _SPECS["wp_seo"] = hooks.Spec(lambda a: a.get("action") == "stage_fix", lambda a, run: decide_seo(rt(), a, run))
-    _SPECS["wp_build"] = hooks.Spec(lambda a: a.get("action") in ("set_brand", "build_page"),
+    _SPECS["wp_build"] = hooks.Spec(lambda a: _mod("tools.build").is_write_action(a),
                                     lambda a, run: decide_build(rt(), a, run))
     proof, seo, build = _mod("tools.proof"), _mod("tools.seo"), _mod("tools.build")
     ctx.register_tool(name="wp_proof", toolset=TOOLSET, schema=proof.SCHEMA,
@@ -685,3 +701,77 @@ def _register_pack(ctx, get_setting: SettingGetter, data_dir: Any, run_context) 
     ctx.register_tool(name="wp_pack", toolset=TOOLSET, schema=pack.SCHEMA,
                       handler=make_pack_handler(get_setting, data_dir, run_context),
                       description=pack.SCHEMA["description"], emoji=EMOJI)
+
+
+# --- v0.6 M-S0: site-lane change sets through wp_changeset --------------------------------------------
+
+def decide_changeset(rt, args: dict, run) -> dict:
+    """The gate's verdict for one wp_changeset write call (stage, remove, clear): attended runs ask with
+    a per-call card; unattended runs and insufficient access levels are refused before any request."""
+    return _log_block(rt, "wp_changeset", args, run, _decide_changeset(rt, args, run))
+
+
+def _decide_changeset(rt, args: dict, run) -> dict:
+    cs = _mod("tools.changeset")
+    try:
+        action, site, payload = cs.resolve(rt, args)
+    except cs.Refused as r:
+        return {"verdict": "block", "code": r.code, "message": r.message}
+    if action in cs.READ_ACTIONS:
+        return {"verdict": "allow"}
+    reason = run.unattended_reason()
+    if reason:
+        return {"verdict": "block", "code": "unattended",
+                "message": (f"Staging or editing a site change set needs a person, and {reason}. Nothing was sent. "
+                            "wp_changeset get and preview still work.")}
+    refusal = rt.require(site, "draft_stage")
+    if refusal is not None:
+        return {"verdict": "block", "code": refusal.code, "message": refusal.message}
+    return {"verdict": "card",
+            "rule_key": f"wpbruecke:wp_changeset:{site['id']}:{action}:{secrets.token_hex(4)}",
+            "message": cs.card_text(action, site, payload)}
+
+
+def make_changeset_handler(get_setting: SettingGetter, data_dir: Any, run_context,
+                           get_secret: SecretGetter = _default_secret, tickets: Any = None, **kw):
+    tickets = tickets if tickets is not None else _mod("hooks").TICKETS
+
+    def handler(args: dict, **kwargs: Any) -> str:
+        args = args if isinstance(args, dict) else {}
+
+        def body():
+            if not data_dir:
+                return _no_data()
+            rt = make_runtime(get_setting, data_dir, get_secret, **kw)
+            cs = _mod("tools.changeset")
+            if str(args.get("action") or "") in cs.READ_ACTIONS:
+                return cs.handle(rt, args, who=_agent(kwargs))
+            key = tickets.key("wp_changeset", kwargs.get("session_id"), args)
+            d = decide_changeset(rt, args, run_context())
+            if d["verdict"] == "block":
+                tickets.revoke(key)
+                return {"ok": False, "error": d.get("code", "refused"), "message": d["message"], "sent": False}
+            if d["verdict"] == "card" and not tickets.take(key):
+                out = {"ok": False, "error": "not_approved", "sent": False, "message": (
+                    "This change-set write asks the person first, and no card was answered for this exact call. "
+                    "Nothing was sent.")}
+                cs.log_call(rt, args, out, "refused", _agent(kwargs))
+                return out
+            return cs.handle(rt, args, who=_agent(kwargs))
+        return _guarded("wp_changeset", body, get_secret)
+    return handler
+
+
+def changeset_spec(rt_factory: Callable[[], Any]):
+    """The gate's view of wp_changeset: get and preview pass untouched; stage, remove and clear are gated."""
+    read_actions = _mod("tools.changeset").READ_ACTIONS
+    return _mod("hooks").Spec(lambda a: str(a.get("action") or "") not in read_actions,
+                              lambda a, run: decide_changeset(rt_factory(), a, run))
+
+
+def _register_changeset(ctx, get_setting: SettingGetter, data_dir: Any, run_context) -> None:
+    cs = _mod("tools.changeset")
+    _SPECS["wp_changeset"] = changeset_spec(lambda: make_runtime(get_setting, data_dir))
+    ctx.register_tool(name="wp_changeset", toolset=TOOLSET, schema=cs.SCHEMA,
+                      handler=make_changeset_handler(get_setting, data_dir, run_context),
+                      description=cs.SCHEMA["description"], emoji=EMOJI)

@@ -1,10 +1,12 @@
 <?php
 /**
- * SEO title and description fields.
+ * SEO title, description fields, and basic Open Graph tags (M-C3, A66, R32).
  *
- * _wpbruecke_description and _wpbruecke_title are post meta a drafter can set over REST. They are
- * printed into the page head only when no SEO plugin is active. With Yoast SEO, Rank Math or SEOPress
- * active, their description keys are registered for REST instead, so a drafter can set those.
+ * _wpbruecke_description and _wpbruecke_title are post meta a drafter can set over REST. They and
+ * basic Open Graph tags (og:title, og:description, og:url, og:type, og:image, og:locale) are printed
+ * into the page head only when no SEO plugin is active (JSON-LD is intentionally omitted per D70).
+ * With Yoast SEO, Rank Math or SEOPress active, their description keys are registered
+ * for REST instead, and our head tags are suppressed.
  *
  * @package WPBrueckeConnector
  */
@@ -48,6 +50,21 @@ function wpbruecke_seo_plugin_keys() {
 }
 
 /**
+ * Whether any external SEO plugin owns head tags (including AIOSEO and The SEO Framework).
+ *
+ * @return bool
+ */
+function wpbruecke_seo_has_external_plugin() {
+	if ( wpbruecke_seo_plugin() ) {
+		return true;
+	}
+	if ( defined( 'AIOSEO_VERSION' ) || defined( 'THE_SEO_FRAMEWORK_VERSION' ) ) {
+		return true;
+	}
+	return false;
+}
+
+/**
  * Register the meta fields.
  */
 function wpbruecke_register_meta() {
@@ -72,8 +89,6 @@ function wpbruecke_register_meta() {
 		'auth_callback'     => 'wpbruecke_meta_auth',
 		'description'       => 'The live post a draft copy changes.',
 	);
-	// Set by the review screen's Apply (the person's click), never over REST: Hermes reads it to tell
-	// an applied copy from a discarded one once the copy is in the trash.
 	$applied = array(
 		'type'          => 'integer',
 		'single'        => true,
@@ -103,7 +118,7 @@ function wpbruecke_register_meta() {
 add_action( 'init', 'wpbruecke_register_meta' );
 
 /**
- * The singular post the visitor sees, or null.
+ * The singular post the visitor sees, or 0.
  *
  * @return int
  */
@@ -115,21 +130,86 @@ function wpbruecke_seo_current_id() {
 }
 
 /**
- * Print the description in the head (only without an SEO plugin, only on singular views).
+ * Collect basic Open Graph tags for the current front-end view.
+ *
+ * @return array<string, string>
+ */
+function wpbruecke_seo_og_tags() {
+	if ( wpbruecke_seo_has_external_plugin() ) {
+		return array();
+	}
+	$id = wpbruecke_seo_current_id();
+	if ( $id > 0 ) {
+		$post = get_post( $id );
+		if ( ! $post ) {
+			return array();
+		}
+		$title = trim( (string) get_post_meta( $id, '_wpbruecke_title', true ) );
+		if ( '' === $title ) {
+			$title = trim( (string) get_the_title( $post ) );
+		}
+		if ( '' === $title ) {
+			$title = (string) get_bloginfo( 'name' );
+		}
+		$description = trim( (string) get_post_meta( $id, '_wpbruecke_description', true ) );
+		if ( '' === $description && '' !== trim( (string) $post->post_excerpt ) ) {
+			$description = trim( wp_strip_all_tags( (string) $post->post_excerpt ) );
+		}
+		if ( '' === $description ) {
+			$description = trim( (string) get_bloginfo( 'description' ) );
+		}
+		$url   = (string) get_permalink( $post );
+		$type  = ( 'post' === $post->post_type ) ? 'article' : 'website';
+		$image = (string) get_the_post_thumbnail_url( $post, 'full' );
+		if ( '' === $image ) {
+			$image = (string) get_site_icon_url();
+		}
+	} elseif ( is_front_page() || is_home() ) {
+		$title       = trim( (string) get_bloginfo( 'name' ) );
+		$description = trim( (string) get_bloginfo( 'description' ) );
+		$url         = (string) home_url( '/' );
+		$type        = 'website';
+		$image       = (string) get_site_icon_url();
+	} else {
+		return array();
+	}
+
+	$tags = array(
+		'og:title'  => $title,
+		'og:url'    => $url,
+		'og:type'   => $type,
+		'og:locale' => (string) get_locale(),
+	);
+	if ( '' !== $description ) {
+		$tags['og:description'] = $description;
+	}
+	if ( '' !== $image ) {
+		$tags['og:image'] = $image;
+	}
+	return $tags;
+}
+
+/**
+ * Print meta description and basic Open Graph tags in the head (only without an SEO plugin).
  */
 function wpbruecke_seo_head() {
-	if ( wpbruecke_seo_plugin() ) {
+	if ( wpbruecke_seo_has_external_plugin() ) {
 		return;
 	}
 	$id = wpbruecke_seo_current_id();
-	if ( ! $id ) {
-		return;
+	if ( $id > 0 ) {
+		$description = trim( (string) get_post_meta( $id, '_wpbruecke_description', true ) );
+		if ( '' !== $description ) {
+			echo '<meta name="description" content="' . esc_attr( $description ) . '" />' . "\n";
+		}
 	}
-	$description = trim( (string) get_post_meta( $id, '_wpbruecke_description', true ) );
-	if ( '' === $description ) {
-		return;
+	foreach ( wpbruecke_seo_og_tags() as $property => $content ) {
+		if ( '' === $content ) {
+			continue;
+		}
+		$val = ( 'og:url' === $property || 'og:image' === $property ) ? esc_url( $content ) : esc_attr( $content );
+		echo '<meta property="' . esc_attr( $property ) . '" content="' . $val . '" />' . "\n";
 	}
-	echo '<meta name="description" content="' . esc_attr( $description ) . '" />' . "\n";
 }
 add_action( 'wp_head', 'wpbruecke_seo_head', 1 );
 
@@ -140,11 +220,11 @@ add_action( 'wp_head', 'wpbruecke_seo_head', 1 );
  * @return string
  */
 function wpbruecke_seo_document_title( $title ) {
-	if ( wpbruecke_seo_plugin() ) {
+	if ( wpbruecke_seo_has_external_plugin() ) {
 		return $title;
 	}
 	$id = wpbruecke_seo_current_id();
-	if ( ! $id ) {
+		if ( ! $id ) {
 		return $title;
 	}
 	$seo_title = trim( (string) get_post_meta( $id, '_wpbruecke_title', true ) );

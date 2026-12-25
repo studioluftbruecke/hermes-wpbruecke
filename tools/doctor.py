@@ -1,16 +1,128 @@
 """wp_doctor: per site, who the key is, what it may do, what that lights and what stays dark (F1)."""
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Any, Callable, Optional
 
 from .. import abilities as abilities_mod
 from .. import builders as builders_mod
+from .. import connector_zip as connector_zip_mod
 from .. import features as features_mod
 from .. import packs as packs_mod
-from ..packs.fluentcrm import pack as fluentcrm_pack
 from .. import settings as settings_mod
 from ..runtime import NotFound, Runtime
 from ..store import StoreError
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _plugin_version() -> str:
+    try:
+        text = (_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        m = re.search(r'^version:\s*"?([^"\s]+)"?', text, re.MULTILINE)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return connector_zip_mod.CONNECTOR_VERSION
+
+
+def _desktop_version() -> str:
+    try:
+        data = json.loads((_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version"):
+            return str(data["version"])
+    except (OSError, ValueError):
+        pass
+    return connector_zip_mod.CONNECTOR_VERSION
+
+
+def version_sync(facts: dict) -> dict:
+    """Compare Hermes plugin, shipped connector, site connector, and Desktop versions (RS52)."""
+    plugin_ver = _plugin_version()
+    shipped_ver = connector_zip_mod.CONNECTOR_VERSION
+    desktop_ver = _desktop_version()
+    conn = facts.get("connector")
+    site_ver = str(conn.get("version")) if isinstance(conn, dict) and conn.get("version") else None
+    in_sync = (plugin_ver == shipped_ver == desktop_ver) and (site_ver is None or site_ver == shipped_ver)
+    return {
+        "plugin": plugin_ver,
+        "connector_shipped": shipped_ver,
+        "connector_site": site_ver,
+        "desktop": desktop_ver,
+        "in_sync": in_sync,
+    }
+
+
+def version_sync_line(ver: dict) -> str:
+    site_v = ver.get("connector_site")
+    shipped = ver.get("connector_shipped")
+    plugin_v = ver.get("plugin")
+    desktop_v = ver.get("desktop")
+    conn_part = f"connector {site_v} on site (ships {shipped})" if site_v else f"connector not on site (ships {shipped})"
+    base = f"versions: plugin {plugin_v}, {conn_part}, desktop {desktop_v}"
+    if ver.get("in_sync"):
+        return base
+    return (base + " — version mismatch; update the connector on the site (WPBrücke page → Download connector → "
+            "Plugins → Upload Plugin) and update Hermes plugin and Desktop together")
+
+
+@dataclass(frozen=True)
+class DoctorSection:
+    """One track-registered doctor section: collects site facts and formats plain summary line(s)."""
+    key: str
+    collect: Callable[[Runtime, dict, dict, Any, bool], Any]
+    format_lines: Callable[[Any], Any]
+    needs_standing: bool = False
+    order: int = 100
+
+
+SECTIONS: dict = {}
+_BUILTINS_LOADED = False
+
+
+def _ensure_builtin_sections() -> None:
+    """Import built-in modules that self-register doctor sections (e.g. legal.py -> processors)."""
+    global _BUILTINS_LOADED
+    if _BUILTINS_LOADED:
+        return
+    _BUILTINS_LOADED = True
+    from .. import legal as _legal  # noqa: F401
+
+
+def register_section(section: DoctorSection, *, replace: bool = False) -> DoctorSection:
+    """Register a doctor section so tracks add checks cleanly without editing site_report."""
+    if not isinstance(section, DoctorSection) or not section.key:
+        raise ValueError("section must be a DoctorSection with a non-empty key")
+    if section.key in SECTIONS and not replace:
+        raise ValueError(f"doctor section {section.key!r} is already registered")
+    SECTIONS[section.key] = section
+    return section
+
+
+def unregister_section(key: str) -> Optional[DoctorSection]:
+    """Remove a registered doctor section by key; returns it or None."""
+    return SECTIONS.pop(str(key), None)
+
+
+def list_sections() -> list:
+    """Registered doctor sections in deterministic (order, key) order."""
+    _ensure_builtin_sections()
+    return sorted(SECTIONS.values(), key=lambda s: (s.order, s.key))
+
+
+def _append_lines(lines: list, formatted: Any) -> None:
+    if not formatted:
+        return
+    if isinstance(formatted, str):
+        lines.append(formatted)
+    else:
+        for item in formatted:
+            if item:
+                lines.append(str(item))
 
 SCHEMA = {
     "name": "wp_doctor",
@@ -120,16 +232,30 @@ def site_report(rt: Runtime, site: dict, refresh: bool = True) -> dict:
     lines.append(f"connector: {conn.get('version')}" if conn else
                  "connector: installed (its version shows once the password is sent)" if facts.get("connector_ns") else
                  "connector: not installed (optional)")
+    versions = version_sync(facts)
+    lines.append(version_sync_line(versions))
     packs = packs_mod.status(site, facts)
     for pid, st_ in packs.items():
         lines.append(f"pack {st_['label']}: {'detected' if st_['detected'] else 'not detected'}, "
                      f"{'on' if st_['on'] else 'off'}" + (f"; {st_['needs']}" if st_["needs"] else ""))
     abilities = abilities_mod.doctor_view(site, facts)
     lines.append(abilities_mod.doctor_line(abilities))
-    fluentcrm = fluentcrm_pack.doctor_view(rt, site, facts, refresh) if st.effective not in ("unconfirmed", "stopped") \
-        else None
-    if fluentcrm is not None:
-        lines.append(fluentcrm_pack.doctor_line(fluentcrm))
+    standing_ok = st.effective not in ("unconfirmed", "stopped")
+    extra_fields: dict = {}
+    for pid in packs_mod.ids():
+        spec = packs_mod.REGISTRY[pid]
+        if spec.doctor_view is None:
+            continue
+        key = spec.doctor_key or spec.id
+        view = spec.doctor_view(rt, site, facts, refresh) if standing_ok else None
+        extra_fields[key] = view
+        if view is not None and spec.doctor_line is not None:
+            _append_lines(lines, spec.doctor_line(view))
+    for section in list_sections():
+        data = section.collect(rt, site, facts, st, refresh) if (standing_ok or not section.needs_standing) else None
+        extra_fields[section.key] = data
+        if data is not None:
+            _append_lines(lines, section.format_lines(data))
     hints = builders_mod.site_hints(facts)
     if hints:
         lines.append("page builders on the site: " + ", ".join(builders_mod.LABELS[h] for h in hints)
@@ -144,7 +270,7 @@ def site_report(rt: Runtime, site: dict, refresh: bool = True) -> dict:
         "group": site.get("key_slot") or None, "pairing": pairing, **st.row(),
         "available": [f["feature"] for f in ev["available"]], "not_available": ev["unavailable"],
         "proof_extra_hosts_proposal": proposal, "errors": facts.get("errors") or [], "lines": lines,
-        "packs": packs, "builders": hints, "abilities": abilities, "fluentcrm": fluentcrm,
+        "packs": packs, "builders": hints, "abilities": abilities, "versions": versions, **extra_fields,
         "facts_cache": facts.get("cache"), "health": health,
     }
 

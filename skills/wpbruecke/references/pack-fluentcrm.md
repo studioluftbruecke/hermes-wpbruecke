@@ -1,10 +1,12 @@
 # FluentCRM pack
 
-**Scope:** the FluentCRM pack drafts email campaigns in the site's design, previews them and sends test
-copies to the address the site's admin saved; it schedules a campaign only where the admin switched
-sending on, after a card every time, and it never sends to a contact, never changes another campaign
-status, and never writes contacts, lists, tags or automations. Say that sentence when a request falls
-outside it; the person does the rest in FluentCRM.
+**Scope:** the FluentCRM pack drafts email campaigns in the site's design, previews them, sends test
+copies to the address the site's admin saved, builds double-opt-in newsletter signup forms (with a
+required GDPR consent checkbox, embedded only in drafts or staged copies), creates lists and tags one at
+a time behind an approval card when ticked by the admin, and schedules a campaign only where the admin
+switched sending on, after a card every time; it never sends to a single contact, never changes another
+campaign status, and never writes contacts, sequences or automations. Say that sentence when a request
+falls outside it; the person does the rest in FluentCRM.
 
 ## When it applies
 
@@ -12,7 +14,7 @@ outside it; the person does the rest in FluentCRM.
   WPBrücke connector 0.5.0 or newer, and the site file switches the pack on: `packs: {fluentcrm: true}`.
   Switching it on is the person's decision (a card). Tested with FluentCRM 3.3.5 and FluentCRM Pro
   3.3.1 on WordPress 7.1.5.
-- What Hermes may do is the site admin's setting in wp-admin > Settings > WPBrücke FluentCRM, for the
+- What Hermes can do is the site admin's setting in wp-admin > Settings > WPBrücke FluentCRM, for the
   Hermes user: **View campaigns**, **Write draft campaigns**, **Send test emails** (to the address saved
   there) and **Schedule and send campaigns**. `wp_doctor` shows the boxes in its line `FluentCRM
   permissions (...)` and as `fluentcrm` per site. Until the admin saved that screen for the user, every
@@ -35,6 +37,9 @@ outside it; the person does the rest in FluentCRM.
 | `preview-campaign` | drafts | none | Write draft campaigns | connector route `POST fluentcrm/preview`, then the proof browser | FluentCRM's rendered email at 600 and 390 px with link, image and contrast checks, on the campaign's desk item |
 | `send-test` | drafts | none | Send test emails | connector route `POST fluentcrm/test` | one test copy to the address the admin saved, no other address |
 | `schedule-campaign` | drafts | a card every time, never unattended | Schedule and send campaigns | ability `fluent-crm/change-campaign-status` (action `schedule`, fixed) | schedules a draft campaign, or sends it right after the approval |
+| `signup-form` | drafts | none | Create newsletter signup forms (`signup_form`) | connector route `POST fluentcrm/signup-form` | creates a double-opt-in FluentCRM signup form (`double_optin` forced true) with a required GDPR checkbox, refuses WP role options, embeds only in drafts/staged copies, and optionally creates a draft `[fluentcrm_pref]` preferences page |
+| `create-list` | drafts | a card every time, never unattended | Create lists and tags (`contact_cats`) | connector route `POST fluentcrm/list` | creates one FluentCRM list through a one-call lend of `fcrm_manage_contact_cats` |
+| `create-tag` | drafts | a card every time, never unattended | Create lists and tags (`contact_cats`) | connector route `POST fluentcrm/tag` | creates one FluentCRM tag through a one-call lend of `fcrm_manage_contact_cats` |
 
 ## Draft, prove, test
 
@@ -101,6 +106,7 @@ log (`wp_doctor action=log`, tool `wp_pack`, the campaign title or subject as it
   never grants) and never sends a test copy to any address but the saved one.
 - It never pauses, resumes, unschedules, cancels or deletes a campaign. Of FluentCRM's status changes
   it runs only `schedule`, behind a card.
-- It never reads or writes contacts, lists, tags, sequences or automations. Tag and list names come
-  from `crm-context`.
+- It never reads or writes contacts, sequences or automations, and never deletes lists or tags. Lists and
+  tags can only be created one at a time via `create-list` / `create-tag` behind a card when the admin
+  ticked that box on Settings → WPBrücke FluentCRM.
 - It never schedules unattended, and an approved card never covers the next call.

@@ -1,7 +1,7 @@
 """The FluentCRM pack (v0.5 PK4): newsletters drafted in the site's design, previewed, test-sent, and scheduled
 only where the site's admin switched sending on, after a card every time (A30, A32, A36).
 
-What Hermes may do is the site admin's setting on the connector's screen in wp-admin (Settings > WPBrücke
+What Hermes can do is the site admin's setting on the connector's screen in wp-admin (Settings > WPBrücke
 FluentCRM), read here as ``FcrmPermissions`` through ``GET wpbruecke/v1/fluentcrm/permissions``. While
 "Schedule and send campaigns" is off the Hermes user holds FluentCRM's ``fcrm_read_emails`` only, so FluentCRM
 itself refuses it every write and send; drafts, previews and test mails go through the connector's three
@@ -37,14 +37,20 @@ SCREEN_PATH = "Settings > WPBrücke FluentCRM"
 PERMISSIONS_ROUTE = "/wp-json/wpbruecke/v1/fluentcrm/permissions"
 CACHE_S = 60
 DESK_TYPE = "fluentcrm_campaign"
+BASE_BOXES = ("view", "draft", "test_email", "send")
 BOXES = {"view": "View campaigns", "draft": "Write draft campaigns", "test_email": "Send test emails",
-         "send": "Schedule and send campaigns"}
+         "send": "Schedule and send campaigns", "signup_form": "Create newsletter signup forms",
+         "contact_cats": "Create lists and tags"}
+
+_ROLE_OPTION_KEYS = frozenset({"role", "roles", "user_role", "wp_role", "create_wp_user", "assign_role"})
 
 SCOPE = ("The FluentCRM pack drafts email campaigns in the site's design, previews them and sends test copies to "
          "the address the site's admin saved; it schedules a campaign only where the admin switched sending on, "
-         "after a card every time, and it never sends to a contact, never changes another campaign status, and "
-         "never writes contacts, lists, tags or automations.")
-SCREEN = (f"The site's admin decides what Hermes may do in FluentCRM in wp-admin > {SCREEN_PATH} (the WPBrücke "
+         "after a card every time; where enabled by the admin, it creates double-opt-in newsletter signup forms "
+         "with GDPR consent (embedded only in drafts or staged copies) and creates lists or tags behind an "
+         "approval card (nothing sent). It never sends to a contact, never changes another campaign status, "
+         "and never writes contacts or automations.")
+SCREEN = (f"The site's admin decides what Hermes can do in FluentCRM in wp-admin > {SCREEN_PATH} (the WPBrücke "
           "connector's screen, connector 0.5.0 or newer: pick the Hermes user, tick the boxes, Save); until that "
           "screen is saved for this user, the FluentCRM pack runs nothing.")
 SCREENS = {"": SCREEN, **{k: (f"It is the box \"{label}\" for the Hermes user in wp-admin > {SCREEN_PATH}, which only "
@@ -116,7 +122,8 @@ def doctor_line(view: dict) -> str:
     if not view.get("saved"):
         return (f"FluentCRM permissions ({which}): never saved for this user, so the FluentCRM pack runs nothing "
                 f"until the site's admin saves wp-admin > {SCREEN_PATH}")
-    boxes = ", ".join(f"{label.lower()} {'on' if view.get(k) else 'off'}" for k, label in BOXES.items())
+    keys = [k for k in BOXES if k in BASE_BOXES or k in view]
+    boxes = ", ".join(f"{BOXES[k].lower()} {'on' if view.get(k) else 'off'}" for k in keys)
     return f"FluentCRM permissions ({which}): {boxes}"
 
 
@@ -347,6 +354,46 @@ def run_schedule(rt, site: dict, data: dict, send) -> dict:
     return out
 
 
+def create_list_card(rt, site: dict, data: dict) -> str:
+    title = cut(data.get("title") or "?", 80)
+    lines = [f"Create FluentCRM list \"{title}\". Nothing is sent to any contact."]
+    if data.get("slug"):
+        lines.append(f"Slug: {cut(data['slug'], 60)}")
+    if data.get("description"):
+        lines.append(f"Description: {cut(data['description'], 100)}")
+    return "\n".join(lines)
+
+
+def create_tag_card(rt, site: dict, data: dict) -> str:
+    title = cut(data.get("title") or "?", 80)
+    lines = [f"Create FluentCRM tag \"{title}\". Nothing is sent to any contact."]
+    if data.get("slug"):
+        lines.append(f"Slug: {cut(data['slug'], 60)}")
+    if data.get("description"):
+        lines.append(f"Description: {cut(data['description'], 100)}")
+    return "\n".join(lines)
+
+
+def run_signup_form(rt, site: dict, data: dict, send) -> dict:
+    """Force double_optin on, refuse WordPress role options, and verify GDPR consent."""
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "bad_args", "message": "signup-form input must be an object."}
+    for key in _ROLE_OPTION_KEYS:
+        val = data.get(key)
+        if key in data and val not in (None, "", False):
+            return {"ok": False, "error": "role_option_forbidden",
+                    "message": "WordPress user role options are refused on newsletter signup forms."}
+    if "double_optin" in data and data["double_optin"] is not True:
+        return {"ok": False, "error": "double_optin_required",
+                "message": "double_optin is required and forced on for newsletter signup forms."}
+    payload = dict(data)
+    payload["double_optin"] = True
+    out = send(payload)
+    if out.get("ok") and isinstance(out.get("result"), dict):
+        out["result"].setdefault("preferences_shortcode", "[fluentcrm_pref]")
+    return out
+
+
 # --- the spec ----------------------------------------------------------------------------------------------
 
 _ID = {"type": "integer", "description": "the campaign's id (list-campaigns shows them)"}
@@ -379,6 +426,25 @@ SCHEDULE_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
     "scheduled_at": {"type": "string", "description": "when FluentCRM sends it: ISO 8601 with offset, or "
                                                       "\"YYYY-MM-DD HH:MM:SS\" in site time, at least a minute ahead; "
                                                       "omit to send right after the person approves"}}}
+SIGNUP_FORM_SCHEMA = {"type": "object", "additionalProperties": False,
+                      "required": ["title", "selected_list", "selected_tags"], "properties": {
+    "title": {"type": "string", "description": "the signup form's title"},
+    "template_id": {"type": "string", "enum": ["inline_subscribe", "simple_optin", "with_name_subscribe"],
+                    "description": "FluentCRM form template (default simple_optin)"},
+    "selected_list": {"type": "integer", "description": "target FluentCRM list id"},
+    "selected_tags": {"type": "array", "items": {"type": "integer"},
+                      "description": "target FluentCRM tag ids (at least one)"},
+    "double_optin": {"type": "boolean", "description": "always forced true; false is refused"},
+    "gdpr_label": {"type": "string", "description": "label for the required GDPR consent checkbox"},
+    "privacy_url": {"type": "string", "description": "privacy policy URL linked in the GDPR checkbox"},
+    "embed_post_id": {"type": "integer", "description": "optional draft or staged copy post id to embed the form in"},
+    "embed_mode": {"type": "string", "enum": ["block", "shortcode"], "description": "block (default) or shortcode"},
+    "preferences_post_id": {"type": "integer", "description": "optional draft or staged copy post id to add [fluentcrm_pref]"},
+    "create_preferences_draft": {"type": "boolean", "description": "create a new draft Email Preferences page with [fluentcrm_pref]"}}}
+CAT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["title"], "properties": {
+    "title": {"type": "string", "description": "the list or tag name"},
+    "slug": {"type": "string", "description": "optional slug"},
+    "description": {"type": "string", "description": "optional description"}}}
 
 OPS = {
     "crm-context": OpSpec(ability="fluent-crm/get-crm-context", level="read", needs="view",
@@ -405,6 +471,19 @@ OPS = {
                                 permission="fcrm_manage_emails", card=schedule_card, run=run_schedule,
                                 description="schedule (send) a draft campaign: the person approves a card with the "
                                             "campaign, the send time and the recipient count every time"),
+    "signup-form": OpSpec(route="fluentcrm/signup-form", method="POST", level="drafts", needs="signup_form",
+                          input_schema=SIGNUP_FORM_SCHEMA, run=run_signup_form,
+                          description="create a double-opt-in FluentCRM newsletter signup form with a required "
+                                      "GDPR consent checkbox (refuses role options; embeds only in drafts or "
+                                      "staged copies; supports a [fluentcrm_pref] draft preferences page)"),
+    "create-list": OpSpec(route="fluentcrm/list", method="POST", level="drafts", gate="card", needs="contact_cats",
+                          input_schema=CAT_SCHEMA, card=create_list_card,
+                          description="create one FluentCRM list through a one-call lend, behind an approval "
+                                      "card showing the name (nothing is sent)"),
+    "create-tag": OpSpec(route="fluentcrm/tag", method="POST", level="drafts", gate="card", needs="contact_cats",
+                         input_schema=CAT_SCHEMA, card=create_tag_card,
+                         description="create one FluentCRM tag through a one-call lend, behind an approval "
+                                     "card showing the name (nothing is sent)"),
 }
 
 SPEC = PackSpec(
@@ -413,4 +492,5 @@ SPEC = PackSpec(
     requires={"connector": "0.5.0", "namespaces": [NAMESPACE],
               "abilities": sorted({op.ability for op in OPS.values() if op.ability})},
     scope=SCOPE, ops=OPS, skill="references/pack-fluentcrm.md", permissions=permissions, screens=SCREENS,
+    doctor_view=doctor_view, doctor_line=doctor_line,
 )

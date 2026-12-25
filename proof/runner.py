@@ -30,6 +30,8 @@ from urllib.parse import urlparse
 
 DEFAULT_WIDTHS = (1440, 768, 390)
 VIEWPORT_HEIGHT = 900
+CAPTURE_MAX_HEIGHT = 12000
+CAPTURE_SCROLL_STEP_MS = 200
 MAX_LINKS_CHECKED = 30
 MAX_ERRORS = 20
 IDLE_QUIET_S = 0.5      # network idle: no request in flight for this long
@@ -127,18 +129,22 @@ def child_env(profile_dir: str) -> dict[str, str]:
     return env
 
 
-def browser_args(chrome: str, profile: str, rules: str) -> list[str]:
-    return [
+def browser_args(chrome: str, profile: str, rules: str = "") -> list[str]:
+    args = [
         chrome, "--headless=new", "--remote-debugging-pipe",
         "--no-sandbox", "--disable-dev-shm-usage", "--enable-unsafe-swiftshader",
         "--no-first-run", "--no-default-browser-check", "--disable-extensions",
         "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
         "--disable-sync", "--password-store=basic", "--hide-scrollbars", "--mute-audio",
-        f"--host-resolver-rules={rules}",
-        # The resolver rule stops HTTP; WebRTC would still send STUN over UDP to an IP literal.
+    ]
+    if rules:
+        args.append(f"--host-resolver-rules={rules}")
+    args.extend([
+        # The resolver rule / CDP Fetch filter stops HTTP; WebRTC would still send STUN over UDP.
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
         f"--user-data-dir={profile}", "about:blank",
-    ]
+    ])
+    return args
 
 
 class _Pipe:
@@ -149,21 +155,53 @@ class _Pipe:
         self._buf = b""
         self._next_id = 0
         self.events: list[dict] = []
+        self._handlers: dict[tuple[str, str], object] = {}
+        self._ignored_ids: set[int] = set()
+
+    def register_handler(self, session: str, method: str, fn) -> None:
+        self._handlers[(session, method)] = fn
+
+    def unregister_session(self, session: str) -> None:
+        for key in [k for k in self._handlers if k[0] == session]:
+            self._handlers.pop(key, None)
+
+    def send_nowait(self, method: str, params: dict | None = None, session: str | None = None) -> int:
+        self._next_id += 1
+        cid = self._next_id
+        self._ignored_ids.add(cid)
+        msg = {"id": cid, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        os.write(self._w, json.dumps(msg).encode() + b"\0")
+        return cid
+
+    def _dispatch_event(self, msg: dict) -> None:
+        self.events.append(msg)
+        fn = self._handlers.get((msg.get("sessionId", ""), msg.get("method", "")))
+        if callable(fn):
+            fn(msg)
 
     def call(self, method: str, params: dict | None = None, session: str | None = None) -> dict:
         self._next_id += 1
-        msg = {"id": self._next_id, "method": method, "params": params or {}}
+        cid = self._next_id
+        msg = {"id": cid, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
         os.write(self._w, json.dumps(msg).encode() + b"\0")
         while True:
             reply = self._read_message()
-            if reply.get("id") == self._next_id:
+            if reply is None:
+                raise _Deadline()
+            rid = reply.get("id")
+            if rid == cid:
                 if "error" in reply:
                     raise RuntimeError(f"{method}: {reply['error'].get('message')}")
                 return reply.get("result", {})
+            if rid is not None and rid in self._ignored_ids:
+                self._ignored_ids.discard(rid)
+                continue
             if "method" in reply:
-                self.events.append(reply)
+                self._dispatch_event(reply)
 
     def pump(self, seconds: float) -> None:
         """Read events for up to `seconds` (never past the deadline)."""
@@ -172,8 +210,12 @@ class _Pipe:
             msg = self._read_message(until)
             if msg is None:
                 return
+            rid = msg.get("id")
+            if rid is not None and rid in self._ignored_ids:
+                self._ignored_ids.discard(rid)
+                continue
             if "method" in msg:
-                self.events.append(msg)
+                self._dispatch_event(msg)
 
     def _read_message(self, until: float | None = None) -> dict | None:
         while b"\0" not in self._buf:
@@ -297,6 +339,60 @@ _SCROLL_JS = """(async (maxHeight) => {
   window.scrollTo(0, 0); await frame();
   return true;
 })(__MAX__)"""
+
+_CAPTURE_SCROLL_JS = """(async (maxHeight, stepMs) => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const frame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const step = Math.max(300, Math.round(window.innerHeight * 0.75));
+  const maxSteps = 45;
+  let y = 0;
+  for (let i = 0; i < maxSteps; i++) {
+    const bottom = Math.min(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), maxHeight);
+    window.scrollTo(0, y);
+    await sleep(stepMs);
+    await frame();
+    if (y + window.innerHeight >= bottom) break;
+    y = Math.min(y + step, bottom);
+  }
+  const finalBottom = Math.min(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), maxHeight);
+  window.scrollTo(0, Math.max(0, finalBottom - window.innerHeight));
+  await sleep(stepMs);
+  await frame();
+  // Ensure every image (including loading=lazy) is decoded before screenshot and extraction.
+  const imgs = Array.from(document.images);
+  await Promise.all(imgs.map(img => {
+    try { if (img.loading === 'lazy') img.loading = 'eager'; } catch (e) {}
+    const waitLoad = img.complete ? Promise.resolve() : new Promise(res => {
+      img.addEventListener('load', res, {once: true});
+      img.addEventListener('error', res, {once: true});
+      setTimeout(res, 3500);
+    });
+    return waitLoad.then(() => {
+      if (typeof img.decode === 'function') {
+        return Promise.race([img.decode().catch(() => {}), sleep(2500)]);
+      }
+    });
+  }));
+  window.scrollTo(0, 0);
+  await frame();
+  await frame();
+  return true;
+})(__MAX__, __STEP_MS__)"""
+
+_FREEZE_ANIMATIONS_JS = """(() => {
+  if (!document.querySelector('style[data-wpb-freeze="1"]')) {
+    const st = document.createElement('style');
+    st.setAttribute('data-wpb-freeze', '1');
+    st.textContent = '*, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important; }';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  if (typeof document.getAnimations === 'function') {
+    for (const anim of document.getAnimations()) {
+      try { anim.pause(); } catch (e) {}
+    }
+  }
+  return true;
+})()"""
 
 _PAGE_JS = """(async (cfg) => {
   const out = {};
@@ -542,20 +638,34 @@ class _Tab:
                          and time.monotonic() - self.last_activity >= IDLE_QUIET_S, max_s)
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            self.cdp.call("Target.closeTarget", {"targetId": self.target})
+        if self.cdp is not None:
+            with contextlib.suppress(Exception):
+                self.cdp.unregister_session(self.session)
+            with contextlib.suppress(Exception):
+                self.cdp.call("Target.closeTarget", {"targetId": self.target})
 
 
 def _capture_width(child: _Child, url: str, width: int, *, host: str, extra: set[str], out_dir: Path,
-                   tag: str, max_height: int, check_links: bool) -> dict:
-    row: dict = {"file": None, "bytes": 0, "height": 0, "load_ms": None, "status": None,
-                 "lcp_ms": None, "cls": None, "overflow_px": None, "console_errors": [],
-                 "failed_requests": [], "images": [], "links": [], "contrast": []}
+                   tag: str, max_height: int, check_links: bool, fetch_filter=None,
+                   scroll_step_ms: int = 0, freeze_animations: bool = False,
+                   extra_js: str | None = None) -> dict:
+    row: dict = {"file": None, "bytes": 0, "height": 0, "page_height": 0, "truncated": False,
+                 "load_ms": None, "status": None, "lcp_ms": None, "cls": None, "overflow_px": None,
+                 "console_errors": [], "failed_requests": [], "images": [], "links": [], "contrast": []}
     t0 = time.monotonic()
     tab = _Tab(child, width, host, extra)
     try:
         for domain in ("Page", "Runtime", "Log", "Network"):
             tab.call(f"{domain}.enable")
+        if fetch_filter is not None and child.cdp is not None:
+            cdp = child.cdp
+
+            def _on_paused(ev: dict) -> None:
+                method, params = fetch_filter.handle_paused(ev.get("params") or {})
+                cdp.send_nowait(method, params, session=tab.session)
+
+            cdp.register_handler(tab.session, "Fetch.requestPaused", _on_paused)
+            tab.call("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
         tab.call("Network.setCacheDisabled", {"cacheDisabled": True})
         tab.call("Emulation.setDeviceMetricsOverride",
                  {"width": width, "height": VIEWPORT_HEIGHT, "deviceScaleFactor": 1, "mobile": False})
@@ -571,12 +681,25 @@ def _capture_width(child: _Child, url: str, width: int, *, host: str, extra: set
         with contextlib.suppress(RuntimeError):
             tab.evaluate("document.fonts.ready.then(() => true)", await_promise=True)
         row["idle"] = tab.wait_idle()
-        tab.evaluate(_SCROLL_JS.replace("__MAX__", str(int(max_height))), await_promise=True)
+        if scroll_step_ms > 0:
+            scroll_expr = (_CAPTURE_SCROLL_JS
+                           .replace("__MAX__", str(int(max_height)))
+                           .replace("__STEP_MS__", str(int(scroll_step_ms))))
+            tab.evaluate(scroll_expr, await_promise=True)
+        else:
+            tab.evaluate(_SCROLL_JS.replace("__MAX__", str(int(max_height))), await_promise=True)
         tab.last_activity = time.monotonic()  # lazy images start a frame after the scroll
         row["idle"] = tab.wait_idle(2.0) and row["idle"]
+        if freeze_animations:
+            with contextlib.suppress(RuntimeError):
+                tab.evaluate(_FREEZE_ANIMATIONS_JS)
         cfg = {"links": check_links, "maxLinks": MAX_LINKS_CHECKED, "maxHeight": max_height}
         data = tab.evaluate(_PAGE_JS.replace("__CFG__", json.dumps(cfg)), await_promise=True) or {}
-        height = max(1, min(int(data.get("page_height") or VIEWPORT_HEIGHT), int(max_height)))
+        if extra_js:
+            row["extracted"] = tab.evaluate(extra_js, await_promise=True) or {}
+        page_height = int(data.get("page_height") or 0)
+        height = max(1, min(page_height or VIEWPORT_HEIGHT, int(max_height)))
+        truncated = page_height > int(max_height)
         shot = tab.call("Page.captureScreenshot", {
             "format": "png", "captureBeyondViewport": True, "fromSurface": True,
             "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}})
@@ -589,7 +712,7 @@ def _capture_width(child: _Child, url: str, width: int, *, host: str, extra: set
         links = data.get("links") or []
         row.update({
             "file": name, "bytes": len(png), "height": height,
-            "page_height": int(data.get("page_height") or 0),
+            "page_height": page_height, "truncated": truncated,
             "load_ms": data.get("load_ms"), "status": tab.status, "lcp_ms": data.get("lcp_ms"),
             "cls": data.get("cls"), "overflow_px": data.get("overflow_px"),
             "images": data.get("images") or [],
@@ -620,12 +743,12 @@ def _blocked(failed: list[dict], host: str, extra: set[str]) -> list[str]:
 
 def capture(url: str, *, host: str, connect_ip: str = "", widths=DEFAULT_WIDTHS, extra_hosts=(),
             out_dir: Path, chromium_path: str = "", timeout_s: float = 60, prefix: str = "",
-            max_height: int = 4000) -> dict:
-    """Screenshot `url` at every width into `out_dir` and measure the page.
+            max_height: int = 4000, extra_js: str | None = None,
+            freeze_animations: bool = False, scroll_step_ms: int = 0) -> dict:
+    """Screenshot `url` at every width into `out_dir` and measure the page (WP site policy).
 
-    Files are named ``<width>.png``, or ``<width>-<prefix>.png`` with a prefix (``before``).
-    ``file`` in each width row is that name, relative to `out_dir`. Links are checked once, at the
-    first width. On a browser failure the result carries ``error`` and no widths.
+    Uses ``--host-resolver-rules=MAP * ~NOTFOUND`` so only the site host and ``extra_hosts``
+    resolve. Files are named ``<width>.png``, or ``<width>-<prefix>.png`` with a prefix.
     """
     started = time.monotonic()
     host = (host or urlparse(url).hostname or "").lower()
@@ -643,12 +766,15 @@ def capture(url: str, *, host: str, connect_ip: str = "", widths=DEFAULT_WIDTHS,
     try:
         with child:
             try:
+                assert child.cdp is not None
                 result["chromium"] = child.cdp.call("Browser.getVersion").get("product")
                 for i, width in enumerate(widths):
                     w = int(width)
                     result["widths"][w] = _capture_width(
                         child, url, w, host=host, extra=extra, out_dir=out_dir,
-                        tag=prefix, max_height=max_height, check_links=(i == 0))
+                        tag=prefix, max_height=max_height, check_links=(i == 0),
+                        scroll_step_ms=scroll_step_ms, freeze_animations=freeze_animations,
+                        extra_js=extra_js)
             except _Deadline:
                 result["error"] = f"timed out after {timeout_s:g} s"
             except (RuntimeError, OSError, ValueError) as exc:
@@ -662,5 +788,66 @@ def capture(url: str, *, host: str, connect_ip: str = "", widths=DEFAULT_WIDTHS,
             if h not in blocked:
                 blocked.append(h)
     result["blocked_hosts"] = blocked
+    result["seconds"] = round(time.monotonic() - started, 2)
+    return result
+
+
+def capture_public(url: str, *, widths=DEFAULT_WIDTHS, out_dir: Path, chromium_path: str = "",
+                   timeout_s: float = 90, prefix: str = "", max_height: int = CAPTURE_MAX_HEIGHT,
+                   scroll_step_ms: int = CAPTURE_SCROLL_STEP_MS, freeze_animations: bool = True,
+                   extra_js: str | None = None, allow_loopback: bool = False,
+                   allow_loopback_hosts=None, resolver=None) -> dict:
+    """Capture a public/reference URL under the second browser policy (``net_safety`` CDP Fetch).
+
+    Public hosts resolve normally so CDN assets and fonts load; every request (including
+    subresources and redirects) is filtered through ``net_safety.CdpFetchFilter``, blocking
+    loopback, private, link-local (169.254/16), internal/local hostnames and non-HTTP schemes.
+    """
+    from .. import net_safety
+
+    started = time.monotonic()
+    # Pre-check the top-level URL before spawning Chromium.
+    checked = net_safety.check_url(
+        url,
+        allow_loopback=allow_loopback,
+        allow_loopback_hosts=allow_loopback_hosts,
+        resolver=resolver,
+    )
+    result: dict = {"url": url, "chromium": None, "widths": {}, "blocked_hosts": [],
+                    "blocked_requests": [], "seconds": 0.0}
+    chrome = find_chromium(chromium_path)
+    if not chrome:
+        result["error"] = ("no Chromium found (set the chromium_path setting)" if chromium_path
+                           else "no Chromium found on this host")
+        return result
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    filt = net_safety.CdpFetchFilter(
+        allow_loopback=allow_loopback,
+        allow_loopback_hosts=allow_loopback_hosts,
+        resolver=resolver,
+    )
+    child = _Child(chrome, "", timeout_s)
+    try:
+        with child:
+            try:
+                assert child.cdp is not None
+                result["chromium"] = child.cdp.call("Browser.getVersion").get("product")
+                for width in widths:
+                    w = int(width)
+                    result["widths"][w] = _capture_width(
+                        child, url, w, host=checked.host, extra=set(), out_dir=out_dir,
+                        tag=prefix, max_height=max_height, check_links=False,
+                        fetch_filter=filt, scroll_step_ms=scroll_step_ms,
+                        freeze_animations=freeze_animations, extra_js=extra_js)
+            except _Deadline:
+                result["error"] = f"timed out after {timeout_s:g} s"
+            except (RuntimeError, OSError, ValueError) as exc:
+                tail = child.log_tail()
+                result["error"] = f"{exc}" + (f" (browser log: {tail})" if tail else "")
+    except OSError as exc:
+        result["error"] = f"the browser did not start: {exc}"
+    result["blocked_hosts"] = filt.blocked_hosts
+    result["blocked_requests"] = list(filt.blocked)
     result["seconds"] = round(time.monotonic() - started, 2)
     return result

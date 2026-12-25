@@ -1,10 +1,13 @@
 <?php
 /**
- * The review screen: wp-admin/admin.php?page=wpbruecke-review&post=<id>.
+ * The review screen: wp-admin/admin.php?page=wpbruecke-review(&post=<id>).
  *
- * It shows a post (or a draft copy beside the live post it changes) and buttons that act on the
- * logged-in person's own rights: Publish, Schedule, Apply copy and Apply brand. Every button is a
- * POST to admin-post.php with a nonce; nothing changes on GET. Hermes only links here.
+ * Shows a post (or a draft copy beside the live post it changes) AND the site change set
+ * staged by Hermes. Every button is a POST to admin-post.php with a nonce and acts with the
+ * logged-in person's own capabilities per line; nothing changes on GET. Hermes only links here.
+ *
+ * Cross-lane seam 1 (M-G2 / R19): when applying a staged page copy, also copies `_generate-*`
+ * post meta from the staged copy onto the live post.
  *
  * @package WPBrueckeConnector
  */
@@ -51,7 +54,7 @@ add_filter( 'page_row_actions', 'wpbruecke_review_row_action', 10, 2 );
  * @return string[]
  */
 function wpbruecke_review_verbs() {
-	return array( 'publish', 'schedule', 'apply', 'brand' );
+	return array( 'publish', 'schedule', 'apply', 'brand', 'legal_confirm' );
 }
 
 /**
@@ -66,6 +69,16 @@ function wpbruecke_review_nonce_action( $verb, $post_id ) {
 }
 
 /**
+ * Nonce action for a change-set action (apply, undo, discard).
+ *
+ * @param string $verb Verb.
+ * @return string
+ */
+function wpbruecke_changeset_nonce_action( $verb ) {
+	return 'wpbruecke_changeset_' . $verb;
+}
+
+/**
  * Notices the screen shows after a redirect (code => [type, text]).
  *
  * @return array<string,array>
@@ -76,6 +89,14 @@ function wpbruecke_review_notices() {
 		'scheduled'      => array( 'success', __( 'Scheduled.', 'wpbruecke-connector' ) ),
 		'applied'        => array( 'success', __( 'The copy was applied to the live post (a revision keeps the old version) and the copy moved to the trash.', 'wpbruecke-connector' ) ),
 		'brand_applied'  => array( 'success', __( 'The staged colours are now GeneratePress\' global colours.', 'wpbruecke-connector' ) ),
+		'cs_applied'     => array( 'success', __( 'Selected site changes were applied.', 'wpbruecke-connector' ) ),
+		'cs_partial'     => array( 'warning', __( 'Some site changes were applied; others were skipped (conflict, missing capability, or error).', 'wpbruecke-connector' ) ),
+		'cs_undone'      => array( 'success', __( 'The last apply was undone.', 'wpbruecke-connector' ) ),
+		'cs_undone_part' => array( 'warning', __( 'The last apply was partially undone; lines edited by hand since Apply were left as they are.', 'wpbruecke-connector' ) ),
+		'cs_discarded'   => array( 'success', __( 'Staged changes were discarded.', 'wpbruecke-connector' ) ),
+		'cs_dep_missing' => array( 'error', __( 'Selected changes depend on unselected staged lines. Select the dependencies too or use Apply all.', 'wpbruecke-connector' ) ),
+		'cs_nothing'     => array( 'error', __( 'There are no staged changes to apply.', 'wpbruecke-connector' ) ),
+		'cs_no_undo'     => array( 'error', __( 'There is no applied change set to undo.', 'wpbruecke-connector' ) ),
 		'denied'         => array( 'error', __( 'Your WordPress user is not allowed to do this.', 'wpbruecke-connector' ) ),
 		'bad_date'       => array( 'error', __( 'Pick a date and time in the future.', 'wpbruecke-connector' ) ),
 		'not_draft'      => array( 'error', __( 'This post is already published.', 'wpbruecke-connector' ) ),
@@ -83,9 +104,42 @@ function wpbruecke_review_notices() {
 		'not_gp'         => array( 'error', __( 'The active theme is not GeneratePress, so the staged brand was not applied.', 'wpbruecke-connector' ) ),
 		'nothing_staged' => array( 'error', __( 'There is no staged brand.', 'wpbruecke-connector' ) ),
 		'failed'         => array( 'error', __( 'WordPress refused the change.', 'wpbruecke-connector' ) ),
-		'live_changed'   => array( 'error', __( 'The live page changed since this copy was staged, so the copy was not applied. Stage the change again so nobody\'s edit is lost.', 'wpbruecke-connector' ) ),
-		'kses_stripped'  => array( 'error', __( 'WordPress would strip HTML from this page for your user, so the copy was not applied. A user who may post unfiltered HTML applies it.', 'wpbruecke-connector' ) ),
+		'live_changed'    => array( 'error', __( 'The live page changed since this copy was staged, so the copy was not applied. Stage the change again so nobody\'s edit is lost.', 'wpbruecke-connector' ) ),
+		'kses_stripped'   => array( 'error', __( 'WordPress would strip HTML from this page for your user, so the copy was not applied. A user who may post unfiltered HTML applies it.', 'wpbruecke-connector' ) ),
+		'legal_skeleton'  => array( 'error', __( 'This page is still a legal skeleton marked "needs your legal text". Paste your legal text and click "My legal text is in" before publishing.', 'wpbruecke-connector' ) ),
+		'legal_confirmed' => array( 'success', __( 'Legal skeleton marker removed. You can now review and publish this page.', 'wpbruecke-connector' ) ),
 	);
+}
+
+/**
+ * Store a short user-scoped detail notice for the next render (60 s TTL).
+ *
+ * @param string $detail Plain detail text.
+ */
+function wpbruecke_review_set_detail( $detail ) {
+	$uid = get_current_user_id();
+	if ( $uid > 0 && '' !== trim( (string) $detail ) ) {
+		set_transient( 'wpbruecke_review_detail_' . $uid, (string) $detail, 60 );
+	}
+}
+
+/**
+ * Consume the user-scoped detail notice if any.
+ *
+ * @return string
+ */
+function wpbruecke_review_pop_detail() {
+	$uid = get_current_user_id();
+	if ( $uid <= 0 ) {
+		return '';
+	}
+	$key = 'wpbruecke_review_detail_' . $uid;
+	$val = get_transient( $key );
+	if ( false !== $val ) {
+		delete_transient( $key );
+		return (string) $val;
+	}
+	return '';
 }
 
 /**
@@ -162,42 +216,163 @@ function wpbruecke_review_post_box( $post ) {
 }
 
 /**
- * The staged brand section.
+ * Format a before/after value safely for display on the review screen.
+ *
+ * @param mixed $val Value.
+ * @return string
  */
-function wpbruecke_review_brand_section() {
-	$staged = wpbruecke_staged_brand();
-	if ( ! $staged ) {
+function wpbruecke_review_format_value( $val ) {
+	if ( null === $val || '' === $val ) {
+		return '(empty)';
+	}
+	if ( is_bool( $val ) ) {
+		return $val ? 'true' : 'false';
+	}
+	if ( is_scalar( $val ) ) {
+		return (string) $val;
+	}
+	$encoded = wp_json_encode( $val );
+	return is_string( $encoded ) ? $encoded : '(value)';
+}
+
+/**
+ * Render the staged site change-set section (replaces 0.5.0 brand box).
+ */
+function wpbruecke_review_changeset_section() {
+	if ( ! function_exists( 'wpbruecke_changeset_get' ) ) {
 		return;
 	}
-	echo '<h2>' . esc_html__( 'Staged brand', 'wpbruecke-connector' ) . '</h2>';
-	echo '<p>';
-	foreach ( (array) $staged['colors'] as $item ) {
-		$color = sanitize_hex_color( isset( $item['color'] ) ? $item['color'] : '' );
-		if ( ! $color ) {
-			continue;
+	$cs        = wpbruecke_changeset_get();
+	$ops       = isset( $cs['ops'] ) && is_array( $cs['ops'] ) ? $cs['ops'] : array();
+	$snapshots = isset( $cs['snapshots'] ) && is_array( $cs['snapshots'] ) ? $cs['snapshots'] : array();
+
+	$active_ops = array();
+	foreach ( $ops as $op ) {
+		if ( in_array( $op['state'], array( 'staged', 'conflict', 'failed' ), true ) ) {
+			$active_ops[] = $op;
 		}
-		echo '<span style="display:inline-block;margin:0 12px 8px 0;"><span style="display:inline-block;width:18px;height:18px;vertical-align:middle;border:1px solid #ccc;background:' . esc_attr( $color ) . '"></span> ';
-		echo esc_html( $item['name'] . ' (' . $item['slug'] . ') ' . $color ) . '</span>';
 	}
-	echo '</p>';
-	if ( ! empty( $staged['fonts'] ) ) {
-		echo '<p>' . esc_html__( 'Fonts (shown only; apply them in the Customizer):', 'wpbruecke-connector' ) . ' ';
-		foreach ( (array) $staged['fonts'] as $key => $font ) {
-			echo esc_html( $key . ': ' . $font ) . ' ';
+	if ( empty( $active_ops ) && empty( $snapshots ) ) {
+		return;
+	}
+
+	echo '<h2>' . esc_html__( 'Staged site changes', 'wpbruecke-connector' ) . '</h2>';
+
+	if ( ! empty( $active_ops ) ) {
+		$sorted = wpbruecke_changeset_sort_ops( $active_ops );
+		if ( ! is_wp_error( $sorted ) ) {
+			$active_ops = $sorted;
 		}
-		echo '</p>';
+
+		// Preview link for staged ops.
+		if ( function_exists( 'wpbruecke_changeset_preview_link' ) && ! empty( $cs['set_hash'] ) ) {
+			$plink = wpbruecke_changeset_preview_link();
+			if ( ! is_wp_error( $plink ) && ! empty( $plink['url'] ) ) {
+				echo '<p><a class="button" href="' . esc_url( $plink['url'] ) . '" target="_blank" rel="noopener">' . esc_html__( 'Preview staged site changes', 'wpbruecke-connector' ) . '</a></p>';
+			}
+		}
+
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
+		echo '<input type="hidden" name="action" value="wpbruecke_changeset_apply" />';
+		wp_nonce_field( wpbruecke_changeset_nonce_action( 'apply' ) );
+
+		echo '<table class="widefat striped" style="max-width:1040px;margin-bottom:12px;">';
+		echo '<thead><tr>';
+		echo '<th style="width:28px"></th>';
+		echo '<th>' . esc_html__( 'Change', 'wpbruecke-connector' ) . '</th>';
+		echo '<th>' . esc_html__( 'Before', 'wpbruecke-connector' ) . '</th>';
+		echo '<th>' . esc_html__( 'After', 'wpbruecke-connector' ) . '</th>';
+		echo '<th>' . esc_html__( 'Notes', 'wpbruecke-connector' ) . '</th>';
+		echo '</tr></thead><tbody>';
+
+		$any_applicable = false;
+		foreach ( $active_ops as $op ) {
+			$needs        = isset( $op['needs'] ) && is_array( $op['needs'] ) ? $op['needs'] : array();
+			$missing_caps = wpbruecke_changeset_missing_caps( $needs );
+			$is_conflict  = ! empty( $op['live_changed'] ) || 'conflict' === $op['state'];
+			$disabled     = ! empty( $missing_caps ) || $is_conflict;
+			if ( ! $disabled && 'staged' === $op['state'] ) {
+				$any_applicable = true;
+			}
+			$row_style = $disabled ? ' style="opacity:0.6;background:#f6f7f7;"' : '';
+			echo '<tr data-op-id="' . esc_attr( $op['id'] ) . '"' . $row_style . '>';
+			echo '<td><input type="checkbox" name="ops[]" value="' . esc_attr( $op['id'] ) . '"' . ( $disabled ? ' disabled="disabled"' : ' checked="checked"' ) . ' /></td>';
+			echo '<td><strong>' . esc_html( $op['words'] ) . '</strong><br /><small>' . esc_html( $op['kind'] . ( '' !== $op['key'] ? '.' . $op['key'] : '' ) ) . '</small></td>';
+			$ba     = isset( $op['before_after'] ) && is_array( $op['before_after'] ) ? $op['before_after'] : array();
+			$before = isset( $ba['before'] ) ? wpbruecke_review_format_value( $ba['before'] ) : '';
+			$after  = isset( $ba['after'] ) ? wpbruecke_review_format_value( $ba['after'] ) : '';
+			$is_bank = ( 'wc_offline_payment' === $op['kind'] );
+			echo '<td><code>' . esc_html( $before ) . '</code></td>';
+			if ( $is_bank ) {
+				echo '<td><div style="padding:6px;border:2px solid #d63638;background:#fff;">' . esc_html( $after ) . '</div></td>';
+			} else {
+				echo '<td><code>' . esc_html( $after ) . '</code></td>';
+			}
+			$notes = array();
+			if ( $is_conflict ) {
+				$notes[] = '<span style="color:#d63638;">' . esc_html__( 'changed on the site since Hermes staged this', 'wpbruecke-connector' ) . '</span>';
+			}
+			if ( ! empty( $missing_caps ) ) {
+				$notes[] = '<span>' . esc_html( sprintf( 'Needs capability: %s', implode( ', ', $missing_caps ) ) ) . '</span>';
+			}
+			if ( isset( $op['undo'] ) && 'not_lossless' === $op['undo'] ) {
+				$notes[] = '<span>' . esc_html__( 'Undo is not lossless', 'wpbruecke-connector' ) . '</span>';
+			}
+			$op_warning = ! empty( $op['warning'] ) ? (string) $op['warning'] : '';
+			if ( 'gp_element' === $op['kind'] && ( ! defined( 'DISALLOW_FILE_EDIT' ) || ! DISALLOW_FILE_EDIT ) ) {
+				if ( '' === $op_warning || false === strpos( $op_warning, 'DISALLOW_FILE_EDIT' ) ) {
+					$dfe_msg    = __( "DISALLOW_FILE_EDIT is not set in wp-config.php. While GP Elements is active, any user with unfiltered_html who can edit a Hook element can run PHP. Add define( 'DISALLOW_FILE_EDIT', true ); to wp-config.php.", 'wpbruecke-connector' );
+					$op_warning = '' !== $op_warning ? ( $op_warning . ' ' . $dfe_msg ) : $dfe_msg;
+				}
+			}
+			if ( '' !== $op_warning ) {
+				$notes[] = '<span class="wpb-op-warning" style="color:#996800;font-weight:600;">' . esc_html( $op_warning ) . '</span>';
+			}
+			if ( ! empty( $op['depends_on'] ) ) {
+				$notes[] = '<span>' . esc_html( sprintf( 'Depends on: %s', implode( ', ', (array) $op['depends_on'] ) ) ) . '</span>';
+			}
+			if ( 'failed' === $op['state'] && ! empty( $op['error'] ) ) {
+				$notes[] = '<span style="color:#d63638;">' . esc_html( (string) $op['error'] ) . '</span>';
+			}
+			echo '<td>' . implode( '<br />', $notes ) . '</td>';
+			echo '</tr>';
+		}
+		echo '</tbody></table>';
+
+		if ( $any_applicable ) {
+			echo '<p>';
+			echo '<button type="submit" name="mode" value="all" class="button button-primary" style="margin-right:8px;">' . esc_html__( 'Apply all', 'wpbruecke-connector' ) . '</button>';
+			echo '<button type="submit" name="mode" value="selected" class="button" style="margin-right:8px;">' . esc_html__( 'Apply selected', 'wpbruecke-connector' ) . '</button>';
+			echo '</p>';
+		} else {
+			echo '<p>' . esc_html__( 'No staged lines can be applied with your current user rights (or all lines have live conflicts).', 'wpbruecke-connector' ) . '</p>';
+		}
+		echo '</form>';
+
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin:0 12px 12px 0;">';
+		echo '<input type="hidden" name="action" value="wpbruecke_changeset_discard" />';
+		wp_nonce_field( wpbruecke_changeset_nonce_action( 'discard' ) );
+		submit_button( __( 'Discard staged changes', 'wpbruecke-connector' ), 'secondary', 'submit', false );
+		echo '</form>';
 	}
-	if ( ! current_user_can( 'edit_theme_options' ) ) {
-		echo '<p>' . esc_html__( 'Applying a brand needs a user who can change the theme options.', 'wpbruecke-connector' ) . '</p>';
-		return;
+
+	if ( ! empty( $snapshots ) ) {
+		$last = $snapshots[ count( $snapshots ) - 1 ];
+		echo '<h3>' . esc_html__( 'Applied change sets', 'wpbruecke-connector' ) . '</h3>';
+		echo '<p>' . esc_html(
+			sprintf(
+				'Last apply (%s): %d operation(s). Earlier stacked applies: %d.',
+				$last['at'],
+				count( (array) $last['ops'] ),
+				max( 0, count( $snapshots ) - 1 )
+			)
+		) . '</p>';
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin:0 12px 12px 0;">';
+		echo '<input type="hidden" name="action" value="wpbruecke_changeset_undo" />';
+		wp_nonce_field( wpbruecke_changeset_nonce_action( 'undo' ) );
+		submit_button( __( 'Undo last apply', 'wpbruecke-connector' ), 'secondary', 'submit', false );
+		echo '</form>';
 	}
-	if ( ! wpbruecke_is_generatepress() ) {
-		echo '<p>' . esc_html__( 'The active theme is not GeneratePress, so the brand cannot be applied here.', 'wpbruecke-connector' ) . '</p>';
-		return;
-	}
-	wpbruecke_review_form_open( 'brand', 0 );
-	submit_button( __( 'Apply brand', 'wpbruecke-connector' ), 'primary', 'submit', false );
-	echo '</form>';
 }
 
 /**
@@ -214,8 +389,13 @@ function wpbruecke_review_render() {
 	echo '<div class="wrap">';
 	echo '<h1>' . esc_html__( 'WPBrücke review', 'wpbruecke-connector' ) . '</h1>';
 	$notices = wpbruecke_review_notices();
+	$detail  = wpbruecke_review_pop_detail();
 	if ( isset( $notices[ $notice ] ) ) {
-		echo '<div class="notice notice-' . esc_attr( $notices[ $notice ][0] ) . '"><p>' . esc_html( $notices[ $notice ][1] ) . '</p></div>';
+		echo '<div class="notice notice-' . esc_attr( $notices[ $notice ][0] ) . '"><p>' . esc_html( $notices[ $notice ][1] );
+		if ( '' !== $detail ) {
+			echo ' ' . esc_html( $detail );
+		}
+		echo '</p></div>';
 	}
 	echo '<p>' . esc_html__( 'Every button here acts with your own WordPress user and its rights. Nothing changes until you click.', 'wpbruecke-connector' ) . '</p>';
 
@@ -238,37 +418,41 @@ function wpbruecke_review_render() {
 				echo '<p>' . esc_html__( 'The live post no longer exists.', 'wpbruecke-connector' ) . '</p>';
 			}
 			echo '</div></div>';
-			echo '<h2>' . esc_html__( 'Apply', 'wpbruecke-connector' ) . '</h2>';
-			$elementor = wpbruecke_review_is_elementor_copy( $post );
-			$can_apply = $source && 'trash' !== $source->post_status && current_user_can( 'edit_post', $source->ID ) && current_user_can( 'delete_post', $post->ID );
-			if ( $can_apply && $elementor ) {
-				$can_apply = wpbruecke_elementor_can_apply( $post, $source );
-			}
-			if ( $can_apply ) {
-				if ( $elementor ) {
-					echo '<p>' . esc_html__( 'Apply copies the Elementor layout, title, content, excerpt, page template, featured image and SEO fields of the copy onto the live page, keeps its status, and moves the copy to the trash. It is refused when the live page changed since the copy was staged.', 'wpbruecke-connector' ) . '</p>';
+			if ( $source && 'trash' !== $source->post_status ) {
+				if ( current_user_can( 'edit_post', $source->ID ) && current_user_can( 'delete_post', $post->ID ) ) {
+					echo '<p>';
+					wpbruecke_review_form_open( 'apply', $post->ID );
+					submit_button( __( 'Apply copy to live post', 'wpbruecke-connector' ), 'primary', 'submit', false );
+					echo '</form></p>';
 				} else {
-					echo '<p>' . esc_html__( 'Apply copies the title, content, excerpt, featured image and SEO fields of the copy onto the live post, keeps the live post\'s status, and moves the copy to the trash.', 'wpbruecke-connector' ) . '</p>';
+					echo '<p>' . esc_html__( 'Your user cannot edit the live post, so Apply is not offered.', 'wpbruecke-connector' ) . '</p>';
 				}
-				wpbruecke_review_form_open( 'apply', $post->ID );
-				submit_button( __( 'Apply copy to the live post', 'wpbruecke-connector' ), 'primary', 'submit', false );
-				echo '</form>';
-			} else {
-				echo '<p>' . esc_html__( 'Your user cannot change the live post, so Apply is not offered.', 'wpbruecke-connector' ) . '</p>';
 			}
 		} else {
 			wpbruecke_review_post_box( $post );
-			if ( in_array( $post->post_status, wpbruecke_preview_statuses(), true ) ) {
-				echo '<h2>' . esc_html__( 'Publish', 'wpbruecke-connector' ) . '</h2>';
+			$is_legal_skeleton = function_exists( 'wpbruecke_is_legal_skeleton' ) && wpbruecke_is_legal_skeleton( $post->ID );
+			if ( $is_legal_skeleton ) {
+				echo '<div class="notice notice-error wpbruecke-legal-skeleton-warning" style="max-width:720px;margin:16px 0;">';
+				echo '<p><strong>' . esc_html__( 'Blocking go-live warning: legal skeleton (needs your legal text).', 'wpbruecke-connector' ) . '</strong> ';
+				echo esc_html__( 'This page carries noindex,nofollow and cannot be published until you paste your finished legal text and confirm below.', 'wpbruecke-connector' ) . '</p>';
+				$can_confirm_legal = ( 'page' === $post->post_type ) ? current_user_can( 'edit_page', $post->ID ) : current_user_can( 'edit_post', $post->ID );
+				if ( $can_confirm_legal ) {
+					wpbruecke_review_form_open( 'legal_confirm', $post->ID );
+					submit_button( __( 'My legal text is in', 'wpbruecke-connector' ), 'primary', 'submit', false );
+					echo '</form>';
+				}
+				echo '</div>';
+			} elseif ( in_array( $post->post_status, wpbruecke_preview_statuses(), true ) ) {
 				if ( wpbruecke_review_can_publish( $post ) ) {
+					echo '<div style="margin-top:16px">';
 					wpbruecke_review_form_open( 'publish', $post->ID );
 					submit_button( __( 'Publish now', 'wpbruecke-connector' ), 'primary', 'submit', false );
 					echo '</form>';
 					wpbruecke_review_form_open( 'schedule', $post->ID );
-					echo '<label>' . esc_html__( 'Schedule for', 'wpbruecke-connector' ) . ' <input type="datetime-local" name="wpb_when" required /></label> ';
+					echo '<input type="datetime-local" name="wpb_when" required /> ';
 					submit_button( __( 'Schedule', 'wpbruecke-connector' ), 'secondary', 'submit', false );
-					echo '</form>';
-					echo '<p class="description">' . esc_html( sprintf( /* translators: %s: time zone */ __( 'Times are in the site\'s time zone (%s).', 'wpbruecke-connector' ), wp_timezone_string() ) ) . '</p>';
+					echo '</form></div>';
+					echo '<p class="description">' . esc_html( sprintf( 'Schedule uses the site timezone (%s).', wp_timezone_string() ) ) . '</p>';
 				} else {
 					echo '<p>' . esc_html__( 'Your user cannot publish, so Publish and Schedule are not offered.', 'wpbruecke-connector' ) . '</p>';
 				}
@@ -277,7 +461,8 @@ function wpbruecke_review_render() {
 	} elseif ( ! $post_id ) {
 		echo '<p>' . esc_html__( 'Open this screen from the WPBrücke review desk or from the Review link in the post list.', 'wpbruecke-connector' ) . '</p>';
 	}
-	wpbruecke_review_brand_section();
+	wpbruecke_review_legal_skeletons_section( $post ? (int) $post->ID : 0 );
+	wpbruecke_review_changeset_section();
 	echo '</div>';
 }
 
@@ -312,7 +497,10 @@ function wpbruecke_review_publish() {
 		wpbruecke_review_redirect( $post->ID, 'not_draft' );
 	}
 	if ( (int) get_post_meta( $post->ID, '_wpbruecke_source', true ) > 0 ) {
-		wpbruecke_review_redirect( $post->ID, 'denied' ); // A draft copy is applied, never published as a second post.
+		wpbruecke_review_redirect( $post->ID, 'denied' );
+	}
+	if ( function_exists( 'wpbruecke_is_legal_skeleton' ) && wpbruecke_is_legal_skeleton( $post->ID ) ) {
+		wpbruecke_review_redirect( $post->ID, 'legal_skeleton' );
 	}
 	$result = wp_update_post(
 		array(
@@ -342,6 +530,9 @@ function wpbruecke_review_schedule() {
 	if ( (int) get_post_meta( $post->ID, '_wpbruecke_source', true ) > 0 ) {
 		wpbruecke_review_redirect( $post->ID, 'denied' );
 	}
+	if ( function_exists( 'wpbruecke_is_legal_skeleton' ) && wpbruecke_is_legal_skeleton( $post->ID ) ) {
+		wpbruecke_review_redirect( $post->ID, 'legal_skeleton' );
+	}
 	$raw  = isset( $_POST['wpb_when'] ) ? sanitize_text_field( wp_unslash( $_POST['wpb_when'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- checked in wpbruecke_review_begin().
 	$when = DateTimeImmutable::createFromFormat( 'Y-m-d\TH:i', $raw, wp_timezone() );
 	if ( ! $when || $when->getTimestamp() <= time() + 60 ) {
@@ -363,14 +554,37 @@ function wpbruecke_review_schedule() {
 add_action( 'admin_post_wpbruecke_review_schedule', 'wpbruecke_review_schedule' );
 
 /**
- * Whether a copy was staged through the Elementor route: its apply goes through the same function as the
- * agent's (includes/elementor.php), which carries Elementor's meta and checks the live page.
+ * Whether a copy was staged through the Elementor route.
  *
  * @param WP_Post $copy Copy.
  * @return bool
  */
 function wpbruecke_review_is_elementor_copy( $copy ) {
 	return function_exists( 'wpbruecke_elementor_apply_copy' ) && (bool) get_post_meta( $copy->ID, WPBRUECKE_ELEMENTOR_BASE_META, true );
+}
+
+/**
+ * Copy all GeneratePress `_generate-*` post meta from a staged copy onto the live post (M-G2 / R19).
+ *
+ * @param int $copy_id   Staged copy post ID.
+ * @param int $source_id Live post ID.
+ */
+function wpbruecke_review_copy_generate_meta( $copy_id, $source_id ) {
+	$all_copy_meta = get_post_meta( (int) $copy_id );
+	if ( ! is_array( $all_copy_meta ) ) {
+		return;
+	}
+	foreach ( $all_copy_meta as $meta_key => $values ) {
+		if ( 0 !== strpos( (string) $meta_key, '_generate-' ) ) {
+			continue;
+		}
+		$val = get_post_meta( (int) $copy_id, $meta_key, true );
+		if ( '' === $val || null === $val ) {
+			delete_post_meta( (int) $source_id, $meta_key );
+		} else {
+			update_post_meta( (int) $source_id, $meta_key, wp_slash( $val ) );
+		}
+	}
 }
 
 /**
@@ -399,7 +613,6 @@ function wpbruecke_review_apply() {
 		}
 		wpbruecke_review_redirect( $source->ID, 'applied' );
 	}
-	// wp_update_post() unslashes its input, so the values go in slashed.
 	$result = wp_update_post(
 		wp_slash(
 			array(
@@ -425,6 +638,7 @@ function wpbruecke_review_apply() {
 			update_post_meta( $source->ID, $key, wp_slash( get_post_meta( $copy->ID, $key, true ) ) );
 		}
 	}
+	wpbruecke_review_copy_generate_meta( $copy->ID, $source->ID );
 	update_post_meta( $copy->ID, '_wpbruecke_applied', time() );
 	wp_trash_post( $copy->ID );
 	wpbruecke_review_redirect( $source->ID, 'applied' );
@@ -432,7 +646,7 @@ function wpbruecke_review_apply() {
 add_action( 'admin_post_wpbruecke_review_apply', 'wpbruecke_review_apply' );
 
 /**
- * POST brand: write the staged colours into GeneratePress (edit_theme_options).
+ * POST brand (0.5.0 compatibility): apply staged gp_colors/gp_typography lines.
  */
 function wpbruecke_review_brand() {
 	wpbruecke_review_begin( 'brand' );
@@ -447,3 +661,141 @@ function wpbruecke_review_brand() {
 	wpbruecke_review_redirect( 0, 'brand_applied' );
 }
 add_action( 'admin_post_wpbruecke_review_brand', 'wpbruecke_review_brand' );
+
+/**
+ * POST wpbruecke_changeset_apply: apply all or selected staged lines with per-line capability checks.
+ */
+function wpbruecke_review_changeset_apply() {
+	check_admin_referer( wpbruecke_changeset_nonce_action( 'apply' ) );
+	if ( ! current_user_can( 'edit_posts' ) ) {
+		wpbruecke_review_redirect( 0, 'denied' );
+	}
+	// phpcs:disable WordPress.Security.NonceVerification.Missing -- verified above via check_admin_referer.
+	$mode     = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'all';
+	$selected = null;
+	if ( 'selected' === $mode ) {
+		$raw_ops  = isset( $_POST['ops'] ) && is_array( $_POST['ops'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['ops'] ) ) : array();
+		$selected = array_values( array_filter( $raw_ops ) );
+	}
+	// phpcs:enable
+	$res = wpbruecke_changeset_apply( $selected );
+	if ( is_wp_error( $res ) ) {
+		$err_code = $res->get_error_code();
+		wpbruecke_review_set_detail( $res->get_error_message() );
+		$map = array(
+			'wpbruecke_denied'             => 'denied',
+			'wpbruecke_nothing_staged'     => 'cs_nothing',
+			'wpbruecke_nothing_selected'   => 'cs_nothing',
+			'wpbruecke_missing_dependency' => 'cs_dep_missing',
+		);
+		wpbruecke_review_redirect( 0, isset( $map[ $err_code ] ) ? $map[ $err_code ] : 'failed' );
+	}
+	$has_skips = ! empty( $res['skipped_denied'] ) || ! empty( $res['skipped_conflict'] ) || ! empty( $res['failed'] );
+	if ( $has_skips ) {
+		wpbruecke_review_set_detail(
+			sprintf(
+				'Applied: %d, conflicts: %d, denied: %d, failed: %d.',
+				count( $res['applied'] ),
+				count( $res['skipped_conflict'] ),
+				count( $res['skipped_denied'] ),
+				count( $res['failed'] )
+			)
+		);
+		wpbruecke_review_redirect( 0, 'cs_partial' );
+	}
+	wpbruecke_review_redirect( 0, 'cs_applied' );
+}
+add_action( 'admin_post_wpbruecke_changeset_apply', 'wpbruecke_review_changeset_apply' );
+
+/**
+ * POST wpbruecke_changeset_undo: undo the last applied snapshot with per-line capability & after_hash checks.
+ */
+function wpbruecke_review_changeset_undo() {
+	check_admin_referer( wpbruecke_changeset_nonce_action( 'undo' ) );
+	if ( ! current_user_can( 'edit_posts' ) ) {
+		wpbruecke_review_redirect( 0, 'denied' );
+	}
+	$res = wpbruecke_changeset_undo();
+	if ( is_wp_error( $res ) ) {
+		$err_code = $res->get_error_code();
+		wpbruecke_review_set_detail( $res->get_error_message() );
+		$code = 'wpbruecke_denied' === $err_code ? 'denied' : ( 'wpbruecke_nothing_to_undo' === $err_code ? 'cs_no_undo' : 'failed' );
+		wpbruecke_review_redirect( 0, $code );
+	}
+	if ( ! empty( $res['skipped_edited'] ) ) {
+		$names = array();
+		foreach ( $res['skipped_edited'] as $sk ) {
+			$names[] = $sk['words'] . ' (' . $sk['reason'] . ')';
+		}
+		wpbruecke_review_set_detail( implode( '; ', $names ) );
+		wpbruecke_review_redirect( 0, 'cs_undone_part' );
+	}
+	wpbruecke_review_redirect( 0, 'cs_undone' );
+}
+add_action( 'admin_post_wpbruecke_changeset_undo', 'wpbruecke_review_changeset_undo' );
+
+/**
+ * POST wpbruecke_changeset_discard: discard all staged ops.
+ */
+function wpbruecke_review_changeset_discard() {
+	check_admin_referer( wpbruecke_changeset_nonce_action( 'discard' ) );
+	if ( ! current_user_can( 'edit_posts' ) ) {
+		wpbruecke_review_redirect( 0, 'denied' );
+	}
+	wpbruecke_changeset_discard( null );
+	wpbruecke_review_redirect( 0, 'cs_discarded' );
+}
+add_action( 'admin_post_wpbruecke_changeset_discard', 'wpbruecke_review_changeset_discard' );
+
+/**
+ * Render the blocking go-live warning listing any pending legal skeleton drafts (L2, R44).
+ *
+ * @param int $skip_post_id Post ID already showing the inline skeleton banner above.
+ */
+function wpbruecke_review_legal_skeletons_section( $skip_post_id = 0 ) {
+	if ( ! function_exists( 'wpbruecke_legal_list_skeletons' ) ) {
+		return;
+	}
+	$items = array();
+	foreach ( wpbruecke_legal_list_skeletons() as $row ) {
+		if ( (int) $row['id'] !== (int) $skip_post_id ) {
+			$items[] = $row;
+		}
+	}
+	if ( empty( $items ) ) {
+		return;
+	}
+	echo '<div class="notice notice-error wpbruecke-legal-skeleton-warning" style="max-width:1040px;margin:16px 0;">';
+	echo '<p><strong>' . esc_html__( 'Blocking go-live warning: legal skeleton pages still need your legal text.', 'wpbruecke-connector' ) . '</strong></p>';
+	echo '<ul>';
+	foreach ( $items as $row ) {
+		$pid   = (int) $row['id'];
+		$title = '' !== (string) $row['title'] ? (string) $row['title'] : '#' . $pid;
+		echo '<li style="margin-bottom:8px;"><a href="' . esc_url( wpbruecke_review_url( $pid ) ) . '">' . esc_html( $title ) . '</a> (' . esc_html( (string) $row['status'] ) . ') ';
+		$can_confirm = ( 'page' === $row['type'] ) ? current_user_can( 'edit_page', $pid ) : current_user_can( 'edit_post', $pid );
+		if ( $can_confirm ) {
+			wpbruecke_review_form_open( 'legal_confirm', $pid );
+			submit_button( __( 'My legal text is in', 'wpbruecke-connector' ), 'secondary', 'submit', false );
+			echo '</form>';
+		}
+		echo '</li>';
+	}
+	echo '</ul></div>';
+}
+
+/**
+ * POST legal_confirm ("My legal text is in"): removes _wpbruecke_legal_skeleton after nonce & edit_page check.
+ */
+function wpbruecke_review_legal_confirm() {
+	$post = wpbruecke_review_begin( 'legal_confirm' );
+	if ( 'page' === $post->post_type && ! current_user_can( 'edit_page', $post->ID ) ) {
+		wpbruecke_review_redirect( $post->ID, 'denied' );
+	}
+	if ( function_exists( 'wpbruecke_legal_clear_skeleton' ) ) {
+		wpbruecke_legal_clear_skeleton( $post->ID );
+	} else {
+		delete_post_meta( $post->ID, '_wpbruecke_legal_skeleton' );
+	}
+	wpbruecke_review_redirect( $post->ID, 'legal_confirmed' );
+}
+add_action( 'admin_post_wpbruecke_review_legal_confirm', 'wpbruecke_review_legal_confirm' );

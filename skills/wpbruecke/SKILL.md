@@ -1,7 +1,7 @@
 ---
 name: wpbruecke
-description: "Use for WordPress work via WPBrücke: drafts, proof, SEO."
-version: 0.1.0
+description: "Use for WordPress work via WPBrücke: drafts, site builds, change sets, capture, proof, SEO."
+version: 0.7.0
 ---
 
 # WPBrücke: working on WordPress sites
@@ -20,13 +20,18 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
 | Which sites exist, their health, their site file (tone, languages, do-not-touch) | `wp_sites` (`list`, `get`, `update` with `preview=true` first) |
 | Read posts, pages, drafts, revisions, comments | `wp_content` |
 | Write a draft, upload an image, stage a change to a live post; at the publish level publish, schedule, apply | `wp_draft` |
-| Show a draft or page at three widths with checks | `wp_proof` |
+| Show a draft, live page, or staged change set at three widths with checks; capture a reference URL and compare structurally | `wp_proof`; read `references/capture.md` for capture & compare |
+| Stage site-wide changes (identity, reading, permalinks/timezone/language, menus, Additional CSS, GP/GB theme & Elements) for admin Apply and Undo | `wp_changeset`; read `references/changeset.md` first |
 | SEO of a post or the whole site | `wp_seo` |
 | What waits for the person; add a note; ask for their publish click | `wp_desk` |
-| GeneratePress pack build runs (only when the site's pack is on) | `wp_build`; read `references/pack-generatepress.md` first |
+| GeneratePress & GenerateBlocks page authoring, targeted edits, page layout, patterns, and full site build runs (only when the site's pack is on; `action=capture` works without the pack) | `wp_build`; read `references/pack-generatepress.md` first |
 | Change texts, links or images on an Elementor page (only when the site's Elementor pack is on) | `wp_content get`, then `wp_draft` with `elementor_edits`; read `references/pack-elementor.md` first |
-| Products on a WooCommerce shop: list, draft, and at the publish level create and change (only when the site's WooCommerce pack is on) | `wp_pack`; read `references/pack-woocommerce.md` first |
-| Newsletters in FluentCRM: draft, preview, test email, schedule where the admin allows it (only when the site's FluentCRM pack is on) | `wp_pack`; read `references/pack-fluentcrm.md` first |
+| Products on a WooCommerce shop (simple, variable, Germanized, vouchers/tickets, terms at Publish) and staged `wc_*` store settings/coupons/withdrawal | `wp_pack` + `wp_changeset`; read `references/pack-woocommerce.md` first |
+| Newsletters & double-opt-in signup forms in FluentCRM (`signup-form`, `create-list`, `create-tag`, campaigns) | `wp_pack`; read `references/pack-fluentcrm.md` first |
+| Contact & inquiry forms in Fluent Forms (single-step, GDPR agreement, token styling, notifications, draft embed) | `wp_pack`; read `references/pack-fluentforms.md` first |
+| Appointment booking in FluentBooking (availability schedules, event types, free slots, calendar embed) | `wp_pack`; read `references/pack-fluentbooking.md` first |
+| Events, venues & organizers in The Events Calendar + upcoming-events list block | `wp_pack`; read `references/pack-events.md` first |
+| Legal page skeletons (`_wpbruecke_legal_skeleton`, `noindex`, publish refused), consent & processor check | `wp_build action=legal_skeletons` + `wp_doctor` (`processors`, `consent`) |
 | What happened with a post or page, did WPBrücke change it, who did what when | `wp_doctor action=log` (the write log) |
 
 `@wp:<site>` attaches a site's facts and site file to a message; `@wp:<site>/<id>` one post.
@@ -66,11 +71,15 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
   never fill it on your own to get past the refusal.
 - **Packs.** A pack teaches WPBrücke one theme, builder or plugin; each has a guidance file in this
   skill (`references/pack-<id>.md`: `references/pack-generatepress.md`, `references/pack-elementor.md`,
-  `references/pack-woocommerce.md`, `references/pack-fluentcrm.md`) that names its scope.
+  `references/pack-woocommerce.md`, `references/pack-fluentcrm.md`, `references/pack-fluentforms.md`,
+  `references/pack-fluentbooking.md`, `references/pack-events.md`) that names its scope.
   `wp_doctor` lists per site which packs are detected, on, and what they still need. Only known pack
   ids can be switched on: on `unknown_pack`, tell the person the known ids the refusal lists. Switching
   one on is the person's decision (a card); `packs_guarded` means the run was unattended, so the person
-  switches it on in an attended chat (only GeneratePress also has a switch on the site's Settings tab).
+  switches it on in an attended chat or on the site's Settings tab (Settings renders a switch for every pack).
+- **Site change sets (`wp_changeset`).** Works on any connected site with the 0.6.0+ (0.7.0 for `wc_*` store kinds) connector regardless of
+  packs. Hermes stages ops; nothing takes effect live until an administrator clicks **Apply** on the
+  connector's WPBrücke Review screen. Read `references/changeset.md` before staging.
 - **Plugin packs go through `wp_pack`, and only through its declared ops.** Before the first run on a
   site, call `wp_pack action=list site=<id>`, then `action=describe pack=<id> op=<op>`: they show the
   pack's scope sentence and per op its level, gate, `needs` and input schema. Run only an op the pack
@@ -106,6 +115,30 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
 - **Update offers.** Plugin and theme offers reach WPBrücke only when the site's user holds
   `update_plugins`, which WordPress gives administrators only. Without it, zero plugin updates means
   "not visible", not "none"; say so.
+
+## Site build
+
+Use this workflow when building or redesigning a GeneratePress + GenerateBlocks site (or migrating an existing site):
+
+1. **Check the site first:** `wp_doctor site=<id>` checks reachability, connector/plugin/Desktop version sync, active GP Premium modules, pinned `styles-builder.js`, mailer/SMTP status, and `DISALLOW_FILE_EDIT`.
+2. **Start a build run:** `wp_build action=start site=<id> brief={name, audience, must_have[], tone}` (pass `include_capture: true` when migrating/referencing an existing URL and `include_blog: true` for an optional blog archive + first post as drafts). Steps walk in order: `brief` → (`capture`) → `brand` → `sitemap` → `pages` → (`blog`) → `site_parts` → `features` → `proof` → `handoff`.
+3. **Build gates (`build.gates`):** Default is `person` (each checkpoint waits for the person's Pass gate click on the WPBrücke page). Only the person can switch **Build gates** to `automatic` on the WPBrücke page (`wp_sites update build` is always refused). Under `automatic`, `wp_build action=advance` auto-passes run checkpoints and writes a desk note + activity entry each time — it **never** bypasses `hooks.py` approval cards, unattended blocks, the admin's **Apply** click on WPBrücke Review, or publishing. Build-run pages **always stay drafts**, even at the Publish access level.
+4. **Capture (optional):** `wp_proof action=capture` (or `wp_build action=capture`, which also works without the GP pack) captures a public URL behind `net_safety` in `reference_only` (default, no asset uploads) or `migrate_own` mode. Read `references/capture.md`.
+5. **Build and refine pages (page lane):** `wp_build action=build_page` builds drafts from `sections` (26 presets) or raw `blocks` trees (GB 2 / GB Pro / core), uploading local or remote images through `net_safety`. `wp_build action=edit_page` makes lossless byte-preserving edits by `uid` or `path`; `wp_build action=page_layout` sets allowlisted `_generate-*` layout meta on drafts/staged copies; `wp_build action=pattern` lists or creates local `wp_block` patterns. Read `references/pack-generatepress.md`.
+6. **Stage site parts (site lane):** Stage header/footer Elements (`gp_element`), menus (`menu`), local fonts (`gp_font` via staged font upload), colours (`gp_colors`), typography (`gp_typography`), identity (`identity`), reading (`reading`), and `site_general` into one change set with `wp_changeset action=stage`. Never edit `gp_elements` or other site post types through `wp_draft`.
+7. **Build site features (only for packs switched on):**
+   - **Contact form (`fluentforms`):** `create-form`, `update-form-fields` (GDPR agreement, honeypot on), `update-form-styling` (from site tokens), `fluentform/upsert-email-notification` (admin-saved recipient only), and `embed` into a draft page. Never grant permanent Fluent Forms roles or Manager entries.
+   - **Newsletter signup (`fluentcrm`):** `create-list` and `create-tag` (behind approval cards when ticked by admin), then `signup-form` (double opt-in forced on, required GDPR checkbox, embedded in a draft page + optional `[fluentcrm_pref]` preferences draft).
+   - **Shop (`woocommerce`):** `draft-product` (simple or variable with per-product attributes & Germanized fields), `save-variation`, `draft-voucher` / `draft-ticket`, `shop-page`, and stage `wc_setting`, `wc_shipping_zone`, `wc_offline_payment`, `wc_tax_display`, `wc_withdrawal`, and `wc_coupon` into the **same** site change set with `wp_changeset action=stage`.
+   - **Booking (`fluentbooking`):** `manage-availability`, `manage-event-type` in the admin-chosen host calendar, `get-available-slots`, and `embed` (`fluent-booking/calendar`) into a draft page. Never create permanent `_access_permissions` rows.
+   - **Events (`events`):** `create-venue`, `create-organizer`, `create-event` (with uploaded `image_id`), and `event-list-block` placed in a draft page.
+8. **Legal check, skeletons & consent gate:**
+   - Run `wp_doctor` (`processors`, `consent`, `legal` lines) to check required legal pages (stripping Germanized seeded shortcodes and skeleton markers), consent plugin banner/blocker state (Real Cookie Banner / Complianz), and remote Google Fonts.
+   - Call `wp_build action=legal_skeletons` (works with or without the GP pack) to create draft legal page skeletons (`_wpbruecke_legal_skeleton=1`, `noindex,nofollow`, publish refused by both `wp_draft` and WordPress). WPBrücke writes no legal prose; the owner pastes legal text and clicks **My legal text is in** on WPBrücke Review.
+   - **Consent gate:** refuse any external `<iframe>`, third-party `<script>`, or remote oEmbed unless a consent plugin has both `banner_active` and `blocker_active` true and `wp_proof` sees no third-party request before consent.
+9. **Preview & prove:** Run `wp_proof action=changeset_preview site=<id>` to verify the combined staged site parts in isolation (live site stays untouched), and `wp_proof` with `reference_url` on each built page to get structural compare scores across widths.
+10. **One Admin Apply & Undo:** Direct the person to **Review & Apply** on the WPBrücke Desktop Build run tab (or `wp-admin → WPBrücke Review`) for one administrator click covering core, GP/GB, and `wc_*` store lines together. Admin Undo reverts only the staged site lines; created drafts, products, forms, booking setups, and events remain intact and listed in the handoff.
+11. **Handoff:** `wp_build action=handoff run=<id>` generates the plain-language client editor guide, including blocking go-live warnings for any unconfirmed legal skeletons.
 
 ## Debug order
 

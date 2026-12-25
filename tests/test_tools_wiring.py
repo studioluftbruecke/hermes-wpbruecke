@@ -109,5 +109,5 @@ def test_registered_tool_list_matches(tmp_path):
             return lambda *a, **k: names.append(k.get("name")) if name == "register_tool" else None
     load_plugin().register(Ctx())
     assert [n for n in names if n] == ["wp_doctor", "wp_sites", "wp_content", "wp_draft", "wp_desk", "wp_proof", "wp_seo",
-                                       "wp_build", "wp_pack"]
+                                       "wp_build", "wp_pack", "wp_changeset"]
     assert json.dumps(names)

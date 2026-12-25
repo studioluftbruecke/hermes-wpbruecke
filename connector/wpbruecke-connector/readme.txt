@@ -4,7 +4,7 @@ Tags: drafts, preview, review, seo, elementor
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.5.0
+Stable tag: 0.7.0
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -193,6 +193,24 @@ calling user):
 * A box that is off answers 403 `wpbruecke_fcrm_box_off`; without FluentCRM, 409 `wpbruecke_fcrm_inactive`.
 
 == Changelog ==
+
+= 0.7.0 =
+* Fluent Forms admin screen (Settings -> WPBrücke Fluent Forms) and one-call lent routes (`POST wpbruecke/v1/fluentforms/{op}`, `GET wpbruecke/v1/fluentforms/permissions`): allowlisted single-step forms with GDPR consent, token styling, admin-saved notification recipients, draft-only embeds, and zero permanent Fluent Forms rights or Manager entries.
+* FluentCRM signup forms, lists and tags (`POST wpbruecke/v1/fluentcrm/signup-form`, `list`, `tag`): admin-ticked checkboxes on Settings -> WPBrücke FluentCRM, forced double opt-in with required GDPR consent checkbox, draft-only embed, and one-call lent list/tag creation.
+* WooCommerce variable product drafts (`POST /shop/product`), variations (`POST /shop/variations`), Germanized product fields, Publish-level product terms (`POST /shop/terms`), and 6 administrator-applied store change-set kinds (`wc_setting`, `wc_shipping_zone`, `wc_offline_payment`, `wc_tax_display`, `wc_withdrawal`, `wc_coupon`) with snapshot Undo.
+* FluentBooking admin screen (Settings -> WPBrücke FluentBooking) and one-call lent routes (`wpbruecke/v1/fluentbooking/*`): host-calendar-scoped availability schedules, event types, and free slots with zero `_access_permissions` rows and hard refusals for deletes, bookings, attendees, and reports.
+* The Events Calendar proxy (`wpbruecke/v1/events/*`): creates/updates/lists events, venues, and organizers using the caller's own WordPress capabilities plus signed upcoming-events list widget block helper.
+* Legal facts and skeleton guards (`GET wpbruecke/v1/legal`, `_wpbruecke_legal_skeleton` meta): reader-safe legal page/consent/processor/font facts, `noindex,nofollow` and `X-Robots-Tag` headers on skeletons, server-side publish refusal, and WPBrücke Review confirmation button ("My legal text is in"). Calls no outside service.
+
+= 0.6.0 =
+* Site change-set store (`wpbruecke/v1/changeset`) with PHP kind allowlist, per-line capability checks (`needs`), server-rendered review wording, live base-hash conflict detection, dependency ordering, admin-only Apply, snapshot Undo, and Discard on WPBrücke Review.
+* Core site change-set kinds: `identity`, `reading`, `site_general` (with permalink rewrite flush), `custom_css` (refuses `</style`), and `menu`.
+* GeneratePress, GP Premium, GenerateBlocks, and GB Pro site change-set kinds: `gp_setting`, `gp_colors`, `gp_typography`, `gp_module_setting`, `gp_module`, `gp_font` (local staged font files via `POST wpbruecke/v1/changeset/files`; connector calls no outside service), `gp_element` (`<?php` refused, `_generate_hook_execute_php` never set), `gb_setting`, `gb_style`, `gb_tokens`, `gb_condition`, and `gb_overlay`.
+* Isolated change-set preview links (`POST wpbruecke/v1/changeset/preview-link`) using a separate HMAC domain, inline CSS print methods, write guards, `noindex`, and no-cache headers.
+* GeneratePress page-lane routes: `GET wpbruecke/v1/gp/inspect`, `POST wpbruecke/v1/gp/page-layout/{id}` (allowlisted `_generate-*` meta on drafts/staged copies, admin-switched), `gp_elements` non-admin REST write guard, and `_generate-*` carry-over on staged-copy Apply.
+* Site health mailer check (`GET wpbruecke/v1/site-health`) and basic Open Graph meta tags when no SEO plugin is active.
+* Legacy 0.5.0 `POST /gp/brand` calls migrate cleanly into `gp_colors` and `gp_typography` change-set ops.
+* Calls no outside service: Hermes downloads any remote font files or images before uploading them to WordPress.
 
 = 0.5.0 =
 * Two WooCommerce shop roles, "WPBrücke shop drafter" (draft products only) and "WPBrücke shop

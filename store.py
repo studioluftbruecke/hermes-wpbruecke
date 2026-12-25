@@ -29,13 +29,17 @@ import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-STORES = ("sites", "facts", "desk", "proofs", "seo", "jobs", "build", "tick", "groups", "migration")
+STORES = ("sites", "facts", "desk", "proofs", "captures", "seo", "jobs", "build", "tick", "groups", "migration")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+CAPTURE_MAX_RUNS_PER_SITE = 5
+CAPTURE_MAX_BYTES_PER_SITE = 500 * 1024 * 1024
+_UNSCOPED_CAPTURE_BUCKET = "_unscoped"
 
 
 class StoreError(Exception):
@@ -179,3 +183,88 @@ class Store:
     def job_get(self, job_id: str) -> Optional[dict]:
         check_id(job_id, "job id")
         return self.read_json(self.path("jobs", f"{job_id}.json"), None)
+
+    # --- captures (per-site retention: last 5 runs and 500 MB) ---------------------------------
+    def _capture_bucket(self, site: Optional[str]) -> str:
+        if site is None or str(site).strip() == "":
+            return _UNSCOPED_CAPTURE_BUCKET
+        return check_id(site, "site id")
+
+    def capture_dir(self, run_id: str, site: Optional[str] = None) -> Path:
+        """Validated folder for one capture run under captures/<site_or_unscoped>/<run_id>."""
+        rid = check_id(run_id, "capture id")
+        bucket = self._capture_bucket(site)
+        return self.path("captures", f"{bucket}/{rid}")
+
+    @staticmethod
+    def _dir_bytes(path: Path) -> int:
+        total = 0
+        if not path.exists():
+            return 0
+        for entry in path.rglob("*"):
+            if entry.is_file():
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def list_captures(self, site: Optional[str] = None) -> list[dict]:
+        """List stored capture runs for one site bucket, newest first."""
+        bucket = self._capture_bucket(site)
+        base = self.path("captures", bucket)
+        if not base.is_dir():
+            return []
+        rows: list[dict] = []
+        for child in base.iterdir():
+            if not child.is_dir():
+                continue
+            meta = self.read_json(child / "capture.json", {}) or {}
+            created_at = str(meta.get("created_at") or "")
+            try:
+                mtime = child.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            rows.append({
+                "id": child.name,
+                "path": str(child),
+                "bytes": self._dir_bytes(child),
+                "created_at": created_at,
+                "_sort": (created_at, mtime, child.name),
+            })
+        rows.sort(key=lambda r: r["_sort"], reverse=True)
+        for r in rows:
+            r.pop("_sort", None)
+        return rows
+
+    def prune_captures(
+        self,
+        site: Optional[str] = None,
+        *,
+        max_runs: int = CAPTURE_MAX_RUNS_PER_SITE,
+        max_bytes: int = CAPTURE_MAX_BYTES_PER_SITE,
+    ) -> dict:
+        """Keep at most ``max_runs`` newest captures and ``max_bytes`` total per site bucket."""
+        with self.lock("captures"):
+            runs = self.list_captures(site)
+            kept: list[dict] = []
+            pruned: list[str] = []
+            total_bytes = 0
+            bytes_freed = 0
+            for row in runs:
+                sz = int(row["bytes"])
+                over_count = len(kept) >= max_runs
+                over_bytes = (total_bytes + sz > max_bytes) and (len(kept) > 0 or max_runs == 0)
+                if not over_count and not over_bytes:
+                    kept.append(row)
+                    total_bytes += sz
+                else:
+                    shutil.rmtree(Path(row["path"]), ignore_errors=True)
+                    pruned.append(row["id"])
+                    bytes_freed += sz
+            return {
+                "kept": [r["id"] for r in kept],
+                "pruned": pruned,
+                "bytes_remaining": total_bytes,
+                "bytes_freed": bytes_freed,
+            }

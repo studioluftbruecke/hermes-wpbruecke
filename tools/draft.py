@@ -39,6 +39,9 @@ from ..runtime import NotFound, Runtime
 
 ACTIONS = ("create", "update", "upload_media", "stage", "set_seo", "publish", "schedule", "apply")
 PUBLISHING = ("publish", "schedule", "apply")
+SITE_POST_TYPES = frozenset({
+    "gp_elements", "gblocks_styles", "gblocks_form", "gp_font", "gblocks_overlay", "gblocks_condition",
+})
 SEO_META = ("_wpbruecke_title", "_wpbruecke_description", "_yoast_wpseo_metadesc", "_yoast_wpseo_title",
             "rank_math_description", "rank_math_title", "_seopress_titles_desc", "_seopress_titles_title")
 ALLOWED_STATUS = ("draft", "pending")
@@ -85,6 +88,7 @@ SCHEMA = {
         "featured_media": {"type": "integer"},
         "featured_image": {"type": "object", "properties": {"path": {"type": "string"}, "alt": {"type": "string"}}},
         "path": {"type": "string", "description": "upload_media: local image file"},
+        "url": {"type": "string", "description": "upload_media: remote image URL (fetched via net_safety)"},
         "alt": {"type": "string", "description": "upload_media: alt text (required)"},
         "seo": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
         "note": {"type": "string", "description": "a line for the desk item (what changed and why)"},
@@ -228,6 +232,8 @@ def plan(rt: Runtime, args: dict) -> Plan:
     facts = rt.site_facts(site)
     needs, why = False, "within the site's access level"  # plan D6: no card inside the level
     ptype = str(args.get("type") or "post")
+    if ptype in SITE_POST_TYPES:
+        raise Refused("site_post_type", f"{ptype} is site-wide; stage it with wp_changeset")
     if ptype not in ("post", "page"):
         raise Refused("bad_args", "type must be post or page")
     if args.get("elementor_edits") is not None:
@@ -278,9 +284,10 @@ def plan(rt: Runtime, args: dict) -> Plan:
         else:
             lines.append(f"publish {ptype} {int(args['id'])}")
     elif action == "upload_media":
-        if not args.get("path") or not str(args.get("alt") or "").strip():
-            raise Refused("bad_args", "upload_media needs path and alt (alt text is required)")
-        lines.append(f"upload image {Path(str(args['path'])).name} with alt \"{str(args['alt'])[:120]}\"")
+        if (not args.get("path") and not args.get("url")) or not str(args.get("alt") or "").strip():
+            raise Refused("bad_args", "upload_media needs path (or url) and alt (alt text is required)")
+        src_label = Path(str(args["path"])).name if args.get("path") else str(args.get("url"))[:120]
+        lines.append(f'upload image {src_label} with alt "{str(args["alt"])[:120]}"')
     if args.get("seo"):
         lines.append(f"SEO: {args['seo']}")
     return Plan(site, action, {k: v for k, v in args.items() if k != "site"}, facts, needs, why, lines)
@@ -313,12 +320,47 @@ def _read_image(path: str) -> "tuple[bytes, str, str]":
     return data, mime, name
 
 
-def upload(client, path: str, alt: str, title: str = "") -> dict:
-    data, mime, name = _read_image(path)
+def upload_bytes(client, data: bytes, mime: str, name: str, alt: str, title: str = "") -> dict:
     media = client.request("POST", "/wp-json/wp/v2/media", data=data,
                            headers={"Content-Type": mime, "Content-Disposition": f'attachment; filename="{name}"'}).json()
     client.post(f"/wp-json/wp/v2/media/{media['id']}", {"alt_text": alt[:300], **({"title": title} if title else {})})
     return {"id": media["id"], "src": media.get("source_url"), "alt": alt[:300]}
+
+
+def upload_from_url(client, url: str, alt: str, title: str = "", fetcher=None) -> dict:
+    """Fetch a remote image through ``net_safety.fetch_image`` (G7) and upload to WordPress Media."""
+    if fetcher is None:
+        try:
+            import importlib
+            pkg = __package__.rsplit(".", 1)[0] if __package__ and "." in __package__ else ""
+            ns_mod = importlib.import_module(f"{pkg}.net_safety" if pkg else "net_safety")
+            fetcher = getattr(ns_mod, "fetch_image")
+        except (ImportError, AttributeError):
+            raise Refused(
+                "net_safety_unavailable",
+                "Fetching images from a URL requires net_safety.fetch_image (not installed on this branch).",
+            ) from None
+    try:
+        res = fetcher(url, max_bytes=MAX_IMAGE)
+    except Exception as exc:
+        code = getattr(exc, "code", None) or "image_fetch_refused"
+        raise Refused(str(code), str(exc)) from None
+    data = res["bytes"]
+    mime = str(res.get("content_type") or "")
+    ext = str(res.get("ext") or mimetypes.guess_extension(mime) or ".img")
+    if not ext.startswith("."):
+        ext = "." + ext
+    sig_mime = next((m for sig, m in IMAGE_TYPES.items() if data.startswith(sig)), None)
+    if sig_mime is None or (sig_mime == "image/webp" and data[8:12] != b"WEBP"):
+        raise Refused("bad_image", "only PNG, JPEG, GIF or WebP images can be uploaded")
+    stem = re.sub(r"[^A-Za-z0-9._-]", "-", Path(str(res.get("source_url") or url)).stem or "image")[:60]
+    name = f"{stem}{ext}"
+    return upload_bytes(client, data, sig_mime, name, alt, title=title)
+
+
+def upload(client, path: str, alt: str, title: str = "") -> dict:
+    data, mime, name = _read_image(path)
+    return upload_bytes(client, data, mime, name, alt, title=title)
 
 
 def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: str = "",
@@ -338,8 +380,12 @@ def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: st
     if p.action in PUBLISHING:
         return {**out, **publishing(client, desk, p, trace)}
     if p.action == "upload_media":
-        trace.update(wp_type="media", label=Path(str(args["path"])).name)
-        media = upload(client, args["path"], str(args["alt"]))
+        if args.get("url"):
+            trace.update(wp_type="media", label=str(args["url"])[:120])
+            media = upload_from_url(client, str(args["url"]), str(args["alt"]), fetcher=getattr(rt, "fetch_image", None))
+        else:
+            trace.update(wp_type="media", label=Path(str(args["path"])).name)
+            media = upload(client, args["path"], str(args["alt"]))
         trace["wp_id"] = media.get("id")
         return {**out, "media": media, "next": "pass featured_media to wp_draft create/update"}
 
@@ -594,6 +640,10 @@ def publishing(client, desk: Desk, p: Plan, trace: Optional[dict] = None) -> dic
                       "memory.do_not_touch")
     if post.get("status") == "publish":
         raise Refused("already_published", f"{ptype} {pid} is already published; nothing was sent")
+    from .. import legal as legal_mod
+    skel_refusal = legal_mod.refuse_skeleton_publish(post)
+    if skel_refusal is not None:
+        raise Refused(skel_refusal["error"], skel_refusal["message"])
     if item is not None and item.get("kind") in ("staged_edit", "seo_fix"):
         raise Refused("staged_copy", f"{ptype} {pid} is a staged copy of a live post; use action=apply, which copies "
                       "it onto the live post")

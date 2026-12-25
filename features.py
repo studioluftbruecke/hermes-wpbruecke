@@ -49,6 +49,13 @@ FEATURES = (
                 fix="plugin lists need an administrator key; premium plugins need the connector"),
     FeatureRule("counts", "Drafts, pending posts and held comments", rights=("draft",), keyed=True,
                 fix="add a key of a user that can edit posts"),
+    FeatureRule("changeset", "Stage site-wide changes for one-click admin Apply and Undo", rights=("draft",),
+                keyed=True, connector=True,
+                fix="install the WPBrücke connector 0.6.0 or newer and use a user that can edit posts"),
+    FeatureRule("changeset_preview", "Preview staged site changes in isolation before Apply", rights=("draft",),
+                keyed=True, connector=True,
+                fix="install the WPBrücke connector 0.6.0 or newer"),
+    FeatureRule("capture_compare", "Capture a public reference URL and compare structurally against your build"),
 )
 
 
@@ -62,8 +69,21 @@ def _pack_rules() -> tuple:
     return tuple(out)
 
 
-FEATURES = FEATURES + _pack_rules()
-BY_KEY = {f.key: f for f in FEATURES}
+_CORE_FEATURES = FEATURES
+FEATURES = _CORE_FEATURES
+BY_KEY: dict = {}
+
+
+def refresh() -> None:
+    """Rebuild FEATURES and BY_KEY from core rules plus every currently registered pack."""
+    global FEATURES
+    FEATURES = _CORE_FEATURES + _pack_rules()
+    BY_KEY.clear()
+    BY_KEY.update({f.key: f for f in FEATURES})
+
+
+refresh()
+packs_mod.on_change(refresh)
 
 
 def _connector(facts: dict) -> bool:
