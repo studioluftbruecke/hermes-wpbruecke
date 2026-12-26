@@ -172,18 +172,27 @@ function wpbruecke_elementor_is_cache_key( $key ) {
  * changes made without a modified bump (an SEO plugin's bulk editor, theme-builder conditions): every
  * meta key apply copies or deletes (the _elementor keys but caches, the SEO fields).
  *
- * @param int $post_id Post ID.
+ * @param int  $post_id Post ID.
+ * @param bool $stored  Read the stored values. False only for a copy staged before 0.7.1, whose fingerprint
+ *                      was made from filtered ones.
  * @return string
  */
-function wpbruecke_elementor_fingerprint( $post_id ) {
+function wpbruecke_elementor_fingerprint( $post_id, $stored = true ) {
 	$post = get_post( $post_id );
 	if ( ! $post ) {
 		return '';
 	}
-	$settings = get_post_meta( $post_id, '_elementor_page_settings', true );
+	$all      = $stored ? wpbruecke_stored_meta( $post_id ) : get_post_meta( $post_id );
+	$one      = function ( $key ) use ( $all, $stored, $post_id ) {
+		if ( ! $stored ) {
+			return get_post_meta( $post_id, $key, true );
+		}
+		return isset( $all[ $key ][0] ) ? maybe_unserialize( $all[ $key ][0] ) : '';
+	};
+	$settings = $one( '_elementor_page_settings' );
 	$seo_keys = wpbruecke_seo_copy_keys();
 	$meta     = array();
-	foreach ( get_post_meta( $post_id ) as $key => $values ) {
+	foreach ( $all as $key => $values ) {
 		if ( ( 0 === strpos( $key, '_elementor' ) && ! wpbruecke_elementor_is_cache_key( $key ) ) || in_array( $key, $seo_keys, true ) ) {
 			$meta[ $key ] = $values;
 		}
@@ -195,10 +204,10 @@ function wpbruecke_elementor_fingerprint( $post_id ) {
 		$post->post_title,
 		$post->post_excerpt,
 		$post->post_content,
-		(string) get_post_meta( $post_id, '_elementor_data', true ),
+		(string) $one( '_elementor_data' ),
 		$settings ? wp_json_encode( $settings ) : '',
-		(string) get_post_meta( $post_id, '_wp_page_template', true ),
-		(string) get_post_meta( $post_id, '_thumbnail_id', true ),
+		(string) $one( '_wp_page_template' ),
+		(string) $one( '_thumbnail_id' ),
 		wp_json_encode( $meta ),
 	);
 	return hash( 'sha256', implode( "\x1f", $parts ) );
@@ -717,6 +726,7 @@ function wpbruecke_elementor_make_copy( $source ) {
 			WPBRUECKE_ELEMENTOR_BASE_META,
 			array(
 				'fingerprint'  => wpbruecke_elementor_fingerprint( $source->ID ),
+				'stored'       => true,
 				'modified_gmt' => $source->post_modified_gmt,
 				'staged_at'    => time(),
 			)
@@ -875,7 +885,7 @@ function wpbruecke_elementor_apply_copy( $copy ) {
 	if ( 'builder' !== get_post_meta( $live->ID, '_elementor_edit_mode', true ) ) {
 		return wpbruecke_elementor_error( 'wpbruecke_not_elementor', 'The live post is no longer built with Elementor.', 409 );
 	}
-	if ( ! hash_equals( (string) $base['fingerprint'], wpbruecke_elementor_fingerprint( $live->ID ) ) ) {
+	if ( ! hash_equals( (string) $base['fingerprint'], wpbruecke_elementor_fingerprint( $live->ID, ! empty( $base['stored'] ) ) ) ) {
 		return wpbruecke_elementor_error( 'live_changed', 'The live post changed since this copy was staged; stage it again so nobody\'s change is lost.', 409, array( 'staged_modified_gmt' => isset( $base['modified_gmt'] ) ? $base['modified_gmt'] : null, 'live_modified_gmt' => $live->post_modified_gmt ) );
 	}
 	if ( wpbruecke_elementor_kses_changes( array( 'elements' => $copy_doc->get_elements_data() ) ) ) {

@@ -21,7 +21,7 @@ STEPS = {
     "capture": {"label": "Capture reference", "actors": ["hermes"], "gate": "you",
                 "what": "Read the existing or reference site (sections, images, colours, fonts) behind net_safety."},
     "brand": {"label": "Brand", "actors": ["hermes", "you"], "gate": "you",
-              "what": "Colours, local fonts and typography staged in the change set for your Apply."},
+              "what": "Colours and typography staged in the change set for your Apply."},
     "sitemap": {"label": "Sitemap", "actors": ["hermes", "client"], "gate": "you",
                 "what": "The pages and their order; the client approves, you confirm."},
     "pages": {"label": "Pages as drafts", "actors": ["hermes"], "gate": "you",
@@ -222,8 +222,11 @@ def handoff_guide(
     if skels:
         lines += ["", "## Blocking go-live warnings (legal skeletons)", "",
                   "The following legal page drafts are still marked **Needs your legal text** "
-                  "(`noindex,nofollow`; publishing is blocked until you paste your legal text from a lawyer "
-                  "or generator and click **My legal text is in** on the WPBrücke Review screen):", ""]
+                  + ("(`noindex,nofollow`; publishing is blocked until you paste your legal text from a lawyer "
+                     "or generator and click **My legal text is in** on the WPBrücke Review screen):"
+                     if all(sk.get("publish_blocked", True) for sk in skels) else
+                     "and nothing in WordPress stops them from being published. Paste your legal text from a "
+                     "lawyer or generator before you publish them:"), ""]
         for sk in skels:
             title = sk.get("title") or sk.get("key") or "Legal page"
             wp_id = sk.get("wp_id")

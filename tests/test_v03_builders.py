@@ -124,7 +124,7 @@ def test_stage_and_apply_of_a_title_change_keep_the_builder_body(tmp_path):
     assert staged["ok"] and any("Elementor" in n for n in staged["notes"])
     n = len(fake.requests)
     ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
-    assert ap["ok"] and ap["confirmed"] and ap["applied_fields"] == ["excerpt", "title"]
+    assert ap["ok"] and ap["confirmed"] and ap["applied_fields"] == ["title"]
     posted = [json.loads(r["body"]) for r in fake.requests[n:]
               if r["method"] == "POST" and r["path"] == f"/wp-json/wp/v2/pages/{page['id']}"]
     assert posted and all("content" not in b for b in posted)

@@ -54,7 +54,7 @@ add_filter( 'page_row_actions', 'wpbruecke_review_row_action', 10, 2 );
  * @return string[]
  */
 function wpbruecke_review_verbs() {
-	return array( 'publish', 'schedule', 'apply', 'brand', 'legal_confirm' );
+	return array( 'publish', 'schedule', 'apply', 'legal_confirm' );
 }
 
 /**
@@ -88,21 +88,23 @@ function wpbruecke_review_notices() {
 		'published'      => array( 'success', __( 'Published.', 'wpbruecke-connector' ) ),
 		'scheduled'      => array( 'success', __( 'Scheduled.', 'wpbruecke-connector' ) ),
 		'applied'        => array( 'success', __( 'The copy was applied to the live post (a revision keeps the old version) and the copy moved to the trash.', 'wpbruecke-connector' ) ),
-		'brand_applied'  => array( 'success', __( 'The staged colours are now GeneratePress\' global colours.', 'wpbruecke-connector' ) ),
 		'cs_applied'     => array( 'success', __( 'Selected site changes were applied.', 'wpbruecke-connector' ) ),
 		'cs_partial'     => array( 'warning', __( 'Some site changes were applied; others were skipped (conflict, missing capability, or error).', 'wpbruecke-connector' ) ),
 		'cs_undone'      => array( 'success', __( 'The last apply was undone.', 'wpbruecke-connector' ) ),
-		'cs_undone_part' => array( 'warning', __( 'The last apply was partially undone; lines edited by hand since Apply were left as they are.', 'wpbruecke-connector' ) ),
+		'cs_undone_part' => array( 'warning', __( 'Undo restored only some lines. The others are still as they were, and Undo can try them again:', 'wpbruecke-connector' ) ),
+		'cs_undone_none' => array( 'error', __( 'Undo restored nothing. These lines are still as they were, and Undo can try them again:', 'wpbruecke-connector' ) ),
+		'cs_busy'        => array( 'error', __( 'Another change to the staged lines is still running, so nothing was done. Try again in a few seconds.', 'wpbruecke-connector' ) ),
 		'cs_discarded'   => array( 'success', __( 'Staged changes were discarded.', 'wpbruecke-connector' ) ),
 		'cs_dep_missing' => array( 'error', __( 'Selected changes depend on unselected staged lines. Select the dependencies too or use Apply all.', 'wpbruecke-connector' ) ),
+		'cs_changed'     => array( 'error', __( 'The staged changes were updated after you opened this screen, so nothing was done. Review them again, then click the button.', 'wpbruecke-connector' ) ),
+		'cs_undo_changed' => array( 'error', __( 'The list of applied changes is another one since you opened this screen, so nothing was undone. Look at it again, then click Undo.', 'wpbruecke-connector' ) ),
 		'cs_nothing'     => array( 'error', __( 'There are no staged changes to apply.', 'wpbruecke-connector' ) ),
 		'cs_no_undo'     => array( 'error', __( 'There is no applied change set to undo.', 'wpbruecke-connector' ) ),
 		'denied'         => array( 'error', __( 'Your WordPress user is not allowed to do this.', 'wpbruecke-connector' ) ),
 		'bad_date'       => array( 'error', __( 'Pick a date and time in the future.', 'wpbruecke-connector' ) ),
+		'post_changed'   => array( 'error', __( 'This draft, or the live page it belongs to, was changed after you opened this screen, so nothing was done. Look at it again, then click the button.', 'wpbruecke-connector' ) ),
 		'not_draft'      => array( 'error', __( 'This post is already published.', 'wpbruecke-connector' ) ),
 		'no_source'      => array( 'error', __( 'The live post of this copy no longer exists.', 'wpbruecke-connector' ) ),
-		'not_gp'         => array( 'error', __( 'The active theme is not GeneratePress, so the staged brand was not applied.', 'wpbruecke-connector' ) ),
-		'nothing_staged' => array( 'error', __( 'There is no staged brand.', 'wpbruecke-connector' ) ),
 		'failed'         => array( 'error', __( 'WordPress refused the change.', 'wpbruecke-connector' ) ),
 		'live_changed'    => array( 'error', __( 'The live page changed since this copy was staged, so the copy was not applied. Stage the change again so nobody\'s edit is lost.', 'wpbruecke-connector' ) ),
 		'kses_stripped'   => array( 'error', __( 'WordPress would strip HTML from this page for your user, so the copy was not applied. A user who may post unfiltered HTML applies it.', 'wpbruecke-connector' ) ),
@@ -176,6 +178,88 @@ function wpbruecke_review_can_publish( $post ) {
 }
 
 /**
+ * Hash of what applying a copy overwrites on its live post: text, featured image, SEO fields, GeneratePress
+ * page settings and an Elementor layout. The prefix tells it from hashes made of filtered values.
+ *
+ * @param WP_Post    $post   Post.
+ * @param array|null $stored Its meta rows when they are read already.
+ * @return string
+ */
+function wpbruecke_review_fingerprint( $post, $stored = null ) {
+	$keys = array_merge( wpbruecke_seo_copy_keys(), array( '_thumbnail_id', '_elementor_data' ) );
+	$meta = array();
+	foreach ( null === $stored ? wpbruecke_stored_meta( $post->ID ) : $stored as $key => $values ) {
+		if ( in_array( $key, $keys, true ) || 0 === strpos( (string) $key, '_generate-' ) ) {
+			$meta[ $key ] = $values;
+		}
+	}
+	return 'stored-' . wpbruecke_changeset_hash( array( $post->post_title, $post->post_content, $post->post_excerpt, $meta ) );
+}
+
+/**
+ * Hash of what a button on a post's screen does: what the post holds, where it goes live, and for a copy
+ * which live post it changes and what that one holds. Every button carries it, and a click does nothing when
+ * it is another one by then.
+ *
+ * @param WP_Post    $post   Post.
+ * @param array|null $stored Its meta rows when they are read already.
+ * @return string
+ */
+function wpbruecke_review_seen( $post, $stored = null ) {
+	$meta   = array();
+	$stored = null === $stored ? wpbruecke_stored_meta( $post->ID ) : $stored;
+	foreach ( $stored as $key => $values ) {
+		if ( '_wp_page_template' === $key || ( 0 === strpos( (string) $key, '_elementor' ) && ! wpbruecke_elementor_is_cache_key( $key ) ) ) {
+			$meta[ $key ] = $values;
+		}
+	}
+	$source = isset( $stored['_wpbruecke_source'][0] ) ? (int) $stored['_wpbruecke_source'][0] : 0;
+	$live   = $source ? get_post( $source ) : null;
+	return wpbruecke_changeset_hash(
+		array(
+			wpbruecke_review_fingerprint( $post, $stored ),
+			array( $post->post_type, $post->post_name, $post->post_password, (int) $post->post_parent ),
+			$meta,
+			$source,
+			$live ? array( $live->post_type, $live->post_status, wpbruecke_review_fingerprint( $live ) ) : null,
+		)
+	);
+}
+
+/**
+ * Record what the live post looked like when a copy of it was staged. The copy names its live post through
+ * post meta (over REST or from the Elementor route), so this runs whoever stages.
+ *
+ * @param int    $meta_id Meta row ID.
+ * @param int    $copy_id Copy.
+ * @param string $key     Meta key.
+ * @param mixed  $value   Live post ID.
+ */
+function wpbruecke_review_record_base( $meta_id, $copy_id, $key, $value ) {
+	$live = '_wpbruecke_source' === $key && (int) $value > 0 ? get_post( (int) $value ) : null;
+	if ( $live ) {
+		update_post_meta( $copy_id, '_wpbruecke_base', wpbruecke_review_fingerprint( $live ) );
+	}
+}
+add_action( 'added_post_meta', 'wpbruecke_review_record_base', 10, 4 );
+add_action( 'updated_post_meta', 'wpbruecke_review_record_base', 10, 4 );
+
+/**
+ * Whether the live post changed since the copy was staged. A copy without a hash of the stored values, from an
+ * older connector, counts as outdated when the live post was saved after it.
+ *
+ * @param WP_Post $copy Copy.
+ * @param WP_Post $live Live post.
+ * @return bool
+ */
+function wpbruecke_review_live_changed( $copy, $live ) {
+	$base = (string) get_post_meta( $copy->ID, '_wpbruecke_base', true );
+	return 0 === strpos( $base, 'stored-' )
+		? ! hash_equals( $base, wpbruecke_review_fingerprint( $live ) )
+		: $live->post_modified_gmt > $copy->post_modified_gmt;
+}
+
+/**
  * Open a form to admin-post.php for one verb.
  *
  * @param string $verb    Verb.
@@ -185,6 +269,7 @@ function wpbruecke_review_form_open( $verb, $post_id ) {
 	echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin:0 12px 12px 0;">';
 	echo '<input type="hidden" name="action" value="' . esc_attr( 'wpbruecke_review_' . $verb ) . '" />';
 	echo '<input type="hidden" name="post" value="' . esc_attr( (string) (int) $post_id ) . '" />';
+	echo '<input type="hidden" name="seen" value="' . esc_attr( wpbruecke_review_seen( get_post( $post_id ) ) ) . '" />';
 	wp_nonce_field( wpbruecke_review_nonce_action( $verb, $post_id ) );
 }
 
@@ -236,6 +321,66 @@ function wpbruecke_review_format_value( $val ) {
 }
 
 /**
+ * One named part of a line, escaped.
+ *
+ * @param string $name Name.
+ * @param mixed  $part Value.
+ */
+function wpbruecke_review_op_part( $name, $part ) {
+	$text = is_string( $part ) ? $part : wp_json_encode( $part, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+	echo '<p style="margin:6px 0 2px;">' . esc_html( $name ) . '</p><pre style="margin:0;max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;">' . esc_textarea( (string) $text ) . '</pre>'; // esc_html() would show &#10; as a line break.
+}
+
+/**
+ * The parts of a value, each with what it takes away when it is empty.
+ *
+ * @param array $value Value (names to parts).
+ * @param mixed $now   What the site has now under the same names.
+ */
+function wpbruecke_review_op_parts( $value, $now ) {
+	foreach ( $value as $name => $part ) {
+		$there = is_array( $now ) && isset( $now[ $name ] ) ? $now[ $name ] : null;
+		if ( null !== $part && '' !== $part && array() !== $part ) {
+			wpbruecke_review_op_part( $name, $part );
+			if ( is_array( $part ) && is_string( key( $part ) ) ) {
+				wpbruecke_review_op_parts( array_filter( $part, function ( $v ) { return '' === $v || array() === $v; } ), $there );
+			}
+		} elseif ( ! empty( $there ) ) {
+			/* translators: %s: name of a field */
+			wpbruecke_review_op_part( sprintf( __( '%s: empty. Apply removes what is there now:', 'wpbruecke-connector' ), $name ), $there );
+		}
+	}
+}
+
+/**
+ * Everything one line writes, escaped, and what it replaces or removes. Unfolded when it holds markup.
+ *
+ * @param array $op Op.
+ */
+function wpbruecke_review_op_details( $op ) {
+	$value = $op['value'];
+	$now   = $op['base']['value'];
+	if ( ! is_array( $value ) ) {
+		if ( ! $op['markup'] ) {
+			return; // Before and After show it in full.
+		}
+		$value = array( 'value' => $value );
+	} elseif ( array_keys( $value ) === range( 0, count( $value ) - 1 ) ) {
+		$value = array( 'value' => $value );
+	}
+	echo '<details' . ( $op['markup'] ? ' open' : '' ) . '><summary>' . esc_html__( 'Everything this line writes', 'wpbruecke-connector' ) . '</summary>';
+	wpbruecke_review_op_parts( $value, $now );
+	if ( ! empty( $now['content'] ) && in_array( $op['kind'], array( 'gp_element', 'gb_overlay' ), true ) ) {
+		if ( ! isset( $value['content'] ) ) {
+			echo '<p>' . esc_html__( 'content stays as it is.', 'wpbruecke-connector' ) . '</p>';
+		} elseif ( '' !== $value['content'] && $value['content'] !== $now['content'] ) {
+			wpbruecke_review_op_part( __( 'content on the site now', 'wpbruecke-connector' ), $now['content'] );
+		}
+	}
+	echo '</details>';
+}
+
+/**
  * Render the staged site change-set section (replaces 0.5.0 brand box).
  */
 function wpbruecke_review_changeset_section() {
@@ -274,6 +419,7 @@ function wpbruecke_review_changeset_section() {
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		echo '<input type="hidden" name="action" value="wpbruecke_changeset_apply" />';
+		echo '<input type="hidden" name="set_hash" value="' . esc_attr( $cs['set_hash'] ) . '" />';
 		wp_nonce_field( wpbruecke_changeset_nonce_action( 'apply' ) );
 
 		echo '<table class="widefat striped" style="max-width:1040px;margin-bottom:12px;">';
@@ -297,16 +443,21 @@ function wpbruecke_review_changeset_section() {
 			$row_style = $disabled ? ' style="opacity:0.6;background:#f6f7f7;"' : '';
 			echo '<tr data-op-id="' . esc_attr( $op['id'] ) . '"' . $row_style . '>';
 			echo '<td><input type="checkbox" name="ops[]" value="' . esc_attr( $op['id'] ) . '"' . ( $disabled ? ' disabled="disabled"' : ' checked="checked"' ) . ' /></td>';
-			echo '<td><strong>' . esc_html( $op['words'] ) . '</strong><br /><small>' . esc_html( $op['kind'] . ( '' !== $op['key'] ? '.' . $op['key'] : '' ) ) . '</small></td>';
+			echo '<td><strong>' . esc_html( $op['words'] ) . '</strong><br /><small>' . esc_html( $op['kind'] . ( '' !== $op['key'] ? '.' . $op['key'] : '' ) ) . '</small>';
+			wpbruecke_review_op_details( $op );
+			echo '</td>';
 			$ba     = isset( $op['before_after'] ) && is_array( $op['before_after'] ) ? $op['before_after'] : array();
 			$before = isset( $ba['before'] ) ? wpbruecke_review_format_value( $ba['before'] ) : '';
 			$after  = isset( $ba['after'] ) ? wpbruecke_review_format_value( $ba['after'] ) : '';
+			if ( 'identity' === $op['kind'] && in_array( $op['key'], array( 'blogname', 'blogdescription' ), true ) ) {
+				$before = wp_specialchars_decode( $before, ENT_QUOTES ); // WordPress stores these two encoded.
+			}
 			$is_bank = ( 'wc_offline_payment' === $op['kind'] );
-			echo '<td><code>' . esc_html( $before ) . '</code></td>';
+			echo '<td><code>' . esc_textarea( $before ) . '</code></td>';
 			if ( $is_bank ) {
-				echo '<td><div style="padding:6px;border:2px solid #d63638;background:#fff;">' . esc_html( $after ) . '</div></td>';
+				echo '<td><div style="padding:6px;border:2px solid #d63638;background:#fff;">' . esc_textarea( $after ) . '</div></td>';
 			} else {
-				echo '<td><code>' . esc_html( $after ) . '</code></td>';
+				echo '<td><code>' . esc_textarea( $after ) . '</code></td>';
 			}
 			$notes = array();
 			if ( $is_conflict ) {
@@ -314,6 +465,23 @@ function wpbruecke_review_changeset_section() {
 			}
 			if ( ! empty( $missing_caps ) ) {
 				$notes[] = '<span>' . esc_html( sprintf( 'Needs capability: %s', implode( ', ', $missing_caps ) ) ) . '</span>';
+			}
+			if ( $op['contains'] ) {
+				/* translators: %s: list such as "a script, an event handler" */
+				$notes[] = '<strong style="color:#d63638;">' . esc_html( sprintf( __( 'Contains %s. Apply puts it on the site with your rights: read it first.', 'wpbruecke-connector' ), implode( ', ', $op['contains'] ) ) ) . '</strong>';
+			}
+			if ( $op['markup'] ) {
+				$notes[] = '<span>' . esc_html__( 'This line holds markup. The check for scripts looks for common ways only, so read the markup itself.', 'wpbruecke-connector' ) . '</span>';
+			}
+			if ( ! empty( $op['filtered'] ) ) {
+				$cleaned = __( 'WordPress cleaned this markup when it was staged.', 'wpbruecke-connector' );
+				if ( ! empty( $op['removed'] ) ) {
+					/* translators: %s: list such as "<svg>, onclick" */
+					$cleaned .= ' ' . sprintf( __( 'It removed: %s.', 'wpbruecke-connector' ), implode( ', ', $op['removed'] ) );
+				} else {
+					$cleaned .= ' ' . __( 'It changed some characters or values.', 'wpbruecke-connector' );
+				}
+				$notes[] = '<span>' . esc_html( $cleaned ) . '</span>';
 			}
 			if ( isset( $op['undo'] ) && 'not_lossless' === $op['undo'] ) {
 				$notes[] = '<span>' . esc_html__( 'Undo is not lossless', 'wpbruecke-connector' ) . '</span>';
@@ -351,6 +519,7 @@ function wpbruecke_review_changeset_section() {
 
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin:0 12px 12px 0;">';
 		echo '<input type="hidden" name="action" value="wpbruecke_changeset_discard" />';
+		echo '<input type="hidden" name="set_hash" value="' . esc_attr( $cs['set_hash'] ) . '" />';
 		wp_nonce_field( wpbruecke_changeset_nonce_action( 'discard' ) );
 		submit_button( __( 'Discard staged changes', 'wpbruecke-connector' ), 'secondary', 'submit', false );
 		echo '</form>';
@@ -367,8 +536,24 @@ function wpbruecke_review_changeset_section() {
 				max( 0, count( $snapshots ) - 1 )
 			)
 		) . '</p>';
+		$words = array_column( $ops, 'words', 'id' );
+		$left  = array();
+		foreach ( (array) $last['ops'] as $op_id ) {
+			$left[] = isset( $words[ $op_id ] ) ? $words[ $op_id ] : $op_id;
+		}
+		echo '<p>' . esc_html(
+			sprintf(
+				$last['tried']
+					/* translators: %s: names of lines */
+					? __( 'Not undone yet: %s. Undo tries them again; when that is still not possible it goes on to the apply before.', 'wpbruecke-connector' )
+					/* translators: %s: names of lines */
+					: __( 'Undo restores: %s.', 'wpbruecke-connector' ),
+				implode( '; ', $left )
+			)
+		) . '</p>';
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin:0 12px 12px 0;">';
 		echo '<input type="hidden" name="action" value="wpbruecke_changeset_undo" />';
+		echo '<input type="hidden" name="undo_hash" value="' . esc_attr( wpbruecke_changeset_undo_hash( $snapshots ) ) . '" />';
 		wp_nonce_field( wpbruecke_changeset_nonce_action( 'undo' ) );
 		submit_button( __( 'Undo last apply', 'wpbruecke-connector' ), 'secondary', 'submit', false );
 		echo '</form>';
@@ -419,7 +604,9 @@ function wpbruecke_review_render() {
 			}
 			echo '</div></div>';
 			if ( $source && 'trash' !== $source->post_status ) {
-				if ( current_user_can( 'edit_post', $source->ID ) && current_user_can( 'delete_post', $post->ID ) ) {
+				if ( ! wpbruecke_review_is_elementor_copy( $post ) && wpbruecke_review_live_changed( $post, $source ) ) {
+					echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'The live page changed since this copy was staged. Applying the copy would undo that change, so Apply is not offered. Ask Hermes to stage the change again from the live page.', 'wpbruecke-connector' ) . '</p></div>';
+				} elseif ( current_user_can( 'edit_post', $source->ID ) && current_user_can( 'delete_post', $post->ID ) ) {
 					echo '<p>';
 					wpbruecke_review_form_open( 'apply', $post->ID );
 					submit_button( __( 'Apply copy to live post', 'wpbruecke-connector' ), 'primary', 'submit', false );
@@ -470,17 +657,20 @@ function wpbruecke_review_render() {
  * Common start of every POST handler: nonce, then the post.
  *
  * @param string $verb Verb.
- * @return WP_Post|null Null for brand.
+ * @param array  $stored The meta rows the click was checked against (by ref): write these, a second read may differ.
+ * @return WP_Post
  */
-function wpbruecke_review_begin( $verb ) {
+function wpbruecke_review_begin( $verb, &$stored = null ) {
 	$post_id = isset( $_POST['post'] ) ? absint( wp_unslash( $_POST['post'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- checked on the next line.
 	check_admin_referer( wpbruecke_review_nonce_action( $verb, $post_id ) );
-	if ( 'brand' === $verb ) {
-		return null;
-	}
 	$post = $post_id ? get_post( $post_id ) : null;
 	if ( ! $post || ! current_user_can( 'edit_post', $post->ID ) ) {
 		wpbruecke_review_redirect( $post_id, 'denied' );
+	}
+	$seen = isset( $_POST['seen'] ) ? sanitize_key( wp_unslash( $_POST['seen'] ) ) : '';
+	$stored = wpbruecke_stored_meta( $post->ID );
+	if ( ! hash_equals( wpbruecke_review_seen( $post, $stored ), $seen ) ) {
+		wpbruecke_review_redirect( $post_id, 'post_changed' );
 	}
 	return $post;
 }
@@ -566,20 +756,16 @@ function wpbruecke_review_is_elementor_copy( $copy ) {
 /**
  * Copy all GeneratePress `_generate-*` post meta from a staged copy onto the live post (M-G2 / R19).
  *
- * @param int $copy_id   Staged copy post ID.
- * @param int $source_id Live post ID.
+ * @param array $stored    Meta rows of the staged copy.
+ * @param int   $source_id Live post ID.
  */
-function wpbruecke_review_copy_generate_meta( $copy_id, $source_id ) {
-	$all_copy_meta = get_post_meta( (int) $copy_id );
-	if ( ! is_array( $all_copy_meta ) ) {
-		return;
-	}
-	foreach ( $all_copy_meta as $meta_key => $values ) {
+function wpbruecke_review_copy_generate_meta( $stored, $source_id ) {
+	foreach ( $stored as $meta_key => $values ) {
 		if ( 0 !== strpos( (string) $meta_key, '_generate-' ) ) {
 			continue;
 		}
-		$val = get_post_meta( (int) $copy_id, $meta_key, true );
-		if ( '' === $val || null === $val ) {
+		$val = maybe_unserialize( $values[0] );
+		if ( '' === $val ) {
 			delete_post_meta( (int) $source_id, $meta_key );
 		} else {
 			update_post_meta( (int) $source_id, $meta_key, wp_slash( $val ) );
@@ -591,7 +777,7 @@ function wpbruecke_review_copy_generate_meta( $copy_id, $source_id ) {
  * POST apply: copy a draft copy onto its live post with the person's own rights, then trash the copy.
  */
 function wpbruecke_review_apply() {
-	$copy      = wpbruecke_review_begin( 'apply' );
+	$copy      = wpbruecke_review_begin( 'apply', $stored );
 	$source_id = (int) get_post_meta( $copy->ID, '_wpbruecke_source', true );
 	$source    = $source_id && $source_id !== $copy->ID ? get_post( $source_id ) : null;
 	if ( ! $source || 'trash' === $source->post_status || $source->post_type !== $copy->post_type ) {
@@ -613,6 +799,9 @@ function wpbruecke_review_apply() {
 		}
 		wpbruecke_review_redirect( $source->ID, 'applied' );
 	}
+	if ( wpbruecke_review_live_changed( $copy, $source ) ) {
+		wpbruecke_review_redirect( $copy->ID, 'live_changed' );
+	}
 	$result = wp_update_post(
 		wp_slash(
 			array(
@@ -627,40 +816,23 @@ function wpbruecke_review_apply() {
 	if ( is_wp_error( $result ) || ! $result ) {
 		wpbruecke_review_redirect( $copy->ID, 'failed' );
 	}
-	$thumbnail = (int) get_post_meta( $copy->ID, '_thumbnail_id', true );
+	$thumbnail = isset( $stored['_thumbnail_id'][0] ) ? (int) $stored['_thumbnail_id'][0] : 0;
 	if ( $thumbnail ) {
 		set_post_thumbnail( $source->ID, $thumbnail );
 	} else {
 		delete_post_thumbnail( $source->ID );
 	}
 	foreach ( wpbruecke_seo_copy_keys() as $key ) {
-		if ( metadata_exists( 'post', $copy->ID, $key ) ) {
-			update_post_meta( $source->ID, $key, wp_slash( get_post_meta( $copy->ID, $key, true ) ) );
+		if ( isset( $stored[ $key ][0] ) ) {
+			update_post_meta( $source->ID, $key, wp_slash( maybe_unserialize( $stored[ $key ][0] ) ) );
 		}
 	}
-	wpbruecke_review_copy_generate_meta( $copy->ID, $source->ID );
+	wpbruecke_review_copy_generate_meta( $stored, $source->ID );
 	update_post_meta( $copy->ID, '_wpbruecke_applied', time() );
 	wp_trash_post( $copy->ID );
 	wpbruecke_review_redirect( $source->ID, 'applied' );
 }
 add_action( 'admin_post_wpbruecke_review_apply', 'wpbruecke_review_apply' );
-
-/**
- * POST brand (0.5.0 compatibility): apply staged gp_colors/gp_typography lines.
- */
-function wpbruecke_review_brand() {
-	wpbruecke_review_begin( 'brand' );
-	if ( ! current_user_can( 'edit_theme_options' ) ) {
-		wpbruecke_review_redirect( 0, 'denied' );
-	}
-	$result = wpbruecke_apply_staged_brand();
-	if ( is_wp_error( $result ) ) {
-		$code = 'wpbruecke_not_generatepress' === $result->get_error_code() ? 'not_gp' : 'nothing_staged';
-		wpbruecke_review_redirect( 0, $code );
-	}
-	wpbruecke_review_redirect( 0, 'brand_applied' );
-}
-add_action( 'admin_post_wpbruecke_review_brand', 'wpbruecke_review_brand' );
 
 /**
  * POST wpbruecke_changeset_apply: apply all or selected staged lines with per-line capability checks.
@@ -677,10 +849,14 @@ function wpbruecke_review_changeset_apply() {
 		$raw_ops  = isset( $_POST['ops'] ) && is_array( $_POST['ops'] ) ? array_map( 'sanitize_text_field', wp_unslash( $_POST['ops'] ) ) : array();
 		$selected = array_values( array_filter( $raw_ops ) );
 	}
+	$seen_hash = isset( $_POST['set_hash'] ) ? sanitize_key( wp_unslash( $_POST['set_hash'] ) ) : '';
 	// phpcs:enable
-	$res = wpbruecke_changeset_apply( $selected );
+	$res = wpbruecke_changeset_apply( $selected, $seen_hash );
 	if ( is_wp_error( $res ) ) {
 		$err_code = $res->get_error_code();
+		if ( 'wpbruecke_set_changed' === $err_code || 'wpbruecke_busy' === $err_code ) {
+			wpbruecke_review_redirect( 0, 'wpbruecke_busy' === $err_code ? 'cs_busy' : 'cs_changed' );
+		}
 		wpbruecke_review_set_detail( $res->get_error_message() );
 		$map = array(
 			'wpbruecke_denied'             => 'denied',
@@ -715,20 +891,25 @@ function wpbruecke_review_changeset_undo() {
 	if ( ! current_user_can( 'edit_posts' ) ) {
 		wpbruecke_review_redirect( 0, 'denied' );
 	}
-	$res = wpbruecke_changeset_undo();
+	$seen_hash = isset( $_POST['undo_hash'] ) ? sanitize_key( wp_unslash( $_POST['undo_hash'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
+	$res       = wpbruecke_changeset_undo( $seen_hash );
 	if ( is_wp_error( $res ) ) {
 		$err_code = $res->get_error_code();
+		if ( 'wpbruecke_busy' === $err_code || 'wpbruecke_undo_changed' === $err_code ) {
+			wpbruecke_review_redirect( 0, 'wpbruecke_busy' === $err_code ? 'cs_busy' : 'cs_undo_changed' );
+		}
 		wpbruecke_review_set_detail( $res->get_error_message() );
 		$code = 'wpbruecke_denied' === $err_code ? 'denied' : ( 'wpbruecke_nothing_to_undo' === $err_code ? 'cs_no_undo' : 'failed' );
 		wpbruecke_review_redirect( 0, $code );
 	}
-	if ( ! empty( $res['skipped_edited'] ) ) {
+	$left = array_merge( $res['skipped_edited'], $res['failed'] );
+	if ( $left ) {
 		$names = array();
-		foreach ( $res['skipped_edited'] as $sk ) {
-			$names[] = $sk['words'] . ' (' . $sk['reason'] . ')';
+		foreach ( $left as $line ) {
+			$names[] = $line['words'] . ' (' . $line['reason'] . ')';
 		}
 		wpbruecke_review_set_detail( implode( '; ', $names ) );
-		wpbruecke_review_redirect( 0, 'cs_undone_part' );
+		wpbruecke_review_redirect( 0, $res['undone'] ? 'cs_undone_part' : 'cs_undone_none' );
 	}
 	wpbruecke_review_redirect( 0, 'cs_undone' );
 }
@@ -742,7 +923,11 @@ function wpbruecke_review_changeset_discard() {
 	if ( ! current_user_can( 'edit_posts' ) ) {
 		wpbruecke_review_redirect( 0, 'denied' );
 	}
-	wpbruecke_changeset_discard( null );
+	$seen_hash = isset( $_POST['set_hash'] ) ? sanitize_key( wp_unslash( $_POST['set_hash'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- verified above.
+	$res       = wpbruecke_changeset_discard( null, $seen_hash );
+	if ( is_wp_error( $res ) ) {
+		wpbruecke_review_redirect( 0, 'wpbruecke_busy' === $res->get_error_code() ? 'cs_busy' : 'cs_changed' );
+	}
 	wpbruecke_review_redirect( 0, 'cs_discarded' );
 }
 add_action( 'admin_post_wpbruecke_changeset_discard', 'wpbruecke_review_changeset_discard' );

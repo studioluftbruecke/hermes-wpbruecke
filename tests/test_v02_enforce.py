@@ -2,6 +2,7 @@
 import json
 import struct
 import zlib
+import xmlrpc.client
 
 import pytest
 
@@ -314,7 +315,7 @@ def test_publish_schedule_apply_read_back(tmp_path):
     assert "New text" in fake.posts[live["id"]]["content"]["raw"]
     assert fake.posts[live["id"]]["meta"]["_wpbruecke_description"] == "Fresh" and ap["seo_matches"]
     assert mod("desk").Desk(rt.store).get(staged["desk_item"])["state"] == "applied"
-    assert ap["applied_fields"] == ["content", "excerpt", "title", "meta._wpbruecke_description"]
+    assert ap["applied_fields"] == ["title", "content", "meta._wpbruecke_description"]
 
 
 def test_publishing_a_staged_copy_is_refused_use_apply(tmp_path):
@@ -417,6 +418,103 @@ def test_run_context_carries_the_cron_execution_id():
     assert lanes.RunContext(cron=True, cron_job_name="other", cron_execution_id="e").run_key() == ""
 
 
+class Chat:
+    """The parts of Hermes' ctx that say who started the turn."""
+    def __init__(self, origin):
+        self.origin = origin
+
+    def session_surface(self):
+        return "telegram"
+
+    def turn_origin(self):
+        if isinstance(self.origin, Exception):
+            raise self.origin
+        return self.origin
+
+
+@pytest.mark.parametrize("origin", ["process_notification", "delegation_result", "kanban_wake", "a_later_one",
+                                    RuntimeError("gateway gone")], ids=str)
+def test_a_turn_hermes_started_itself_does_not_write(tmp_path, origin):
+    fake, rt = setup(tmp_path, "editor")
+    draft_id = fake.add_post(status="draft", title="x")["id"]
+    draft, content, gate = handlers(rt, mod("lanes").run_context_from(Chat(origin)))
+    for call in ({"action": "create", "title": "t"}, {"action": "publish", "id": draft_id}):
+        out = draft({"site": "s", **call})
+        assert out["error"] == "unattended" and "message" in out["message"], out
+        assert gate(tool_name="wp_draft", args={"site": "s", **call}, session_id="x")["action"] == "block"
+    assert content({"site": "s", "action": "get", "id": draft_id})["ok"]
+    assert not writes(fake)
+
+
+@pytest.mark.parametrize("origin", ["process_notification", "delegation_result", "kanban_wake"])
+def test_a_subagent_counts_like_the_turn_it_works_for(tmp_path, origin):
+    """Hermes' own event and child context: ctx.turn_origin() answers None in every subagent."""
+    sessions = pytest.importorskip("gateway.session_context")
+    event_mod = pytest.importorskip("gateway.platforms.event")
+    child = pytest.importorskip("agent.delegation_context").delegated_child_context
+    plugin_session = pytest.importorskip("hermes_cli.plugin_session")
+    if not hasattr(sessions, "bound_turn_origin") or not hasattr(plugin_session, "turn_origin"):
+        pytest.skip("this Hermes does not say who started a turn")
+
+    class Ctx:
+        turn_origin = staticmethod(plugin_session.turn_origin)
+
+        def session_surface(self):
+            return "telegram"
+
+    fake, rt = setup(tmp_path, "editor")
+
+    def create():
+        draft, _, _ = handlers(rt, mod("lanes").run_context_from(Ctx()))
+        return draft({"site": "s", "action": "create", "title": "t"})
+
+    event = event_mod.MessageEvent(text="done")
+    event.set_turn_origin(origin)
+    token = sessions._SESSION_TURN_EVENT.set(event)
+    try:
+        with child():
+            assert Ctx.turn_origin() is None
+            out = create()
+            assert out.get("error") == "unattended" and origin in out["message"], out
+        assert not writes(fake)
+        event.clear_turn_origin()  # Hermes' own step when a person's message joins the running turn
+        with child():
+            assert create()["ok"]
+        assert create()["ok"]
+        sessions._SESSION_TURN_EVENT.set(event_mod.MessageEvent(text="please write a draft"))
+        with child():
+            assert create()["ok"]
+    finally:
+        sessions._SESSION_TURN_EVENT.reset(token)
+
+
+def test_a_bound_origin_that_cannot_be_read_does_not_write(monkeypatch):
+    sessions = pytest.importorskip("gateway.session_context")
+    context = mod("lanes").run_context_from
+
+    def broken():
+        raise RuntimeError("gone")
+    monkeypatch.setattr(sessions, "bound_turn_origin", broken, raising=False)
+    assert context(Chat(None)).unattended_reason()
+    monkeypatch.delattr(sessions, "bound_turn_origin")  # moved: the public answer alone decides
+    assert context(Chat(None)).unattended_reason() is None
+    assert context(Chat("kanban_wake")).unattended_reason()
+
+
+def test_a_turn_a_person_started_or_joined_writes(tmp_path):
+    fake, rt = setup(tmp_path, "editor")
+    chat = Chat("process_notification")
+    assert mod("lanes").run_context_from(chat).unattended_reason()
+    chat.origin = None  # what Hermes answers once the person's message joined the turn
+    draft, _, _ = handlers(rt, mod("lanes").run_context_from(chat))
+    assert draft({"site": "s", "action": "create", "title": "t"})["ok"]
+
+    class Older:  # a Hermes without turn_origin
+        def session_surface(self):
+            return "telegram"
+    assert mod("lanes").run_context_from(Older()).unattended_reason() is None
+
+
 def test_desk_never_changes_automation_run(tmp_path):
     _, rt = setup(tmp_path, "editor")
     d = mod("desk").Desk(rt.store)
@@ -438,21 +536,27 @@ def test_automation_on_another_site_or_switched_off_is_refused(tmp_path):
 
 # --- routes ------------------------------------------------------------------------------------
 
+def click(rt, item, action, **body):
+    """The page's click: it sends the version of the draft it showed."""
+    api = mod("api")
+    return api.desk_act(rt, item, action, {"version": api.desk_item(rt, item)[1]["version"], **body})
+
+
 def test_desk_routes_publish_schedule_apply(tmp_path):
     api = mod("api")
     fake, rt = setup(tmp_path, "editor")
     draft, _, _ = handlers(rt)
     a = draft({"site": "s", "action": "create", "title": "wpb-test v02 route"})
-    s, b = api.desk_act(rt, a["desk_item"], "publish")
+    s, b = click(rt, a["desk_item"], "publish")
     assert s == 200 and b["read_back"]["status"] == "publish" and b["item"]["state"] == "published"
     c = draft({"site": "s", "action": "create", "title": "wpb-test v02 route later"})
-    assert api.desk_act(rt, c["desk_item"], "schedule", {"date": ""})[0] == 400
-    s, b = api.desk_act(rt, c["desk_item"], "schedule", {"date": "2030-03-04T05:06"})
+    assert click(rt, c["desk_item"], "schedule", date="")[0] == 400
+    s, b = click(rt, c["desk_item"], "schedule", date="2030-03-04T05:06")
     assert s == 200 and b["read_back"]["status"] == "future"
     live = fake.add_post(title="wpb-test v02 live")
     st = draft({"site": "s", "action": "stage", "id": live["id"], "content": "route text"})
-    assert api.desk_act(rt, a["desk_item"], "apply")[0] == 400  # not a staged copy
-    s, b = api.desk_act(rt, st["desk_item"], "apply")
+    assert click(rt, a["desk_item"], "apply")[0] == 400  # not a staged copy
+    s, b = click(rt, st["desk_item"], "apply")
     assert s == 200 and b["item"]["state"] == "applied" and b["content_matches"]
     assert api.desk_act(rt, "item-20260101-000000-000000", "publish")[0] == 404
     rows = api.desk_list(rt)[1]["items"]
@@ -465,7 +569,7 @@ def test_desk_routes_below_publish_answer_403_with_the_wordpress_link(tmp_path):
     draft, _, _ = handlers(rt)
     a = draft({"site": "s", "action": "create", "title": "wpb-test v02 drafter"})
     n = len(writes(fake))
-    s, b = api.desk_act(rt, a["desk_item"], "publish")
+    s, b = click(rt, a["desk_item"], "publish")
     assert s == 403 and b["error"] == "level_drafts" and b["ok"] is False
     assert b["review_link"].startswith("https://test.example/wp-admin/admin.php?page=wpbruecke-review")
     assert len(writes(fake)) == n
@@ -502,6 +606,71 @@ def test_revoke_deletes_the_sites_own_password_and_reads_back_401(tmp_path):
     rt.get_setting["site1_url"] = "https://moved.example"
     assert api.site_revoke(mod("runtime").Runtime(rt.get_setting, rt.get_secret, tmp_path, transport=fake),
                            "s")[1]["error"] == "not_paired"
+
+
+def test_a_password_wordpress_no_longer_accepts_counts_as_revoked(tmp_path):
+    api = mod("api")
+    fake, rt = setup(tmp_path, "wpbruecke_drafter")
+    api.sites_check(rt, {"group": 1})
+    fake.password = None  # revoked by hand in WordPress
+    s, b = api.site_revoke(rt, "s")
+    assert s == 200 and b["revoked"] is True and "no longer accepts" in b["message"]
+
+
+@pytest.mark.parametrize("fault, revoked", [((403, "Incorrect username or password."), True), ((405, "XML-RPC services are disabled on this site."), False), (None, False)])
+def test_a_plain_401_is_checked_over_xmlrpc(tmp_path, fault, revoked):
+    """WordPress 6.5 answers a dead application password with rest_not_logged_in, seen on a running one."""
+    api = mod("api")
+    fake, rt = setup(tmp_path, "wpbruecke_drafter")
+    api.sites_check(rt, {"group": 1})
+    fake.routes[("GET", "/wp-json/wp/v2/users/me/application-passwords/introspect")] = \
+        fake.routes[("DELETE", "/wp-json/wp/v2/users/me/application-passwords/u")] = \
+        FakeWP.j(401, {"code": "rest_not_logged_in", "message": "You are not currently logged in."})
+    answer = xmlrpc.client.Fault(*fault) if fault else ({"user_id": "2"},)  # the login works: a server drops the header
+    fake.routes[("POST", "/xmlrpc.php")] = (200, {}, xmlrpc.client.dumps(answer, methodresponse=True).encode())
+    s, b = api.site_revoke(rt, "s")
+    assert s == 200 and b["revoked"] is revoked and ("no longer accepts" in b["message"]) is revoked
+
+
+def refused_everywhere(fake, code="rest_not_logged_in"):
+    fake.routes[("GET", "/wp-json/wp/v2/users/me/application-passwords/introspect")] = \
+        fake.routes[("DELETE", "/wp-json/wp/v2/users/me/application-passwords/u")] = FakeWP.j(401, {"code": code, "message": "no"})
+    fake.routes[("POST", "/xmlrpc.php")] = (200, {}, xmlrpc.client.dumps(
+        xmlrpc.client.Fault(403, "Incorrect username or password."), methodresponse=True).encode())
+
+
+def test_application_passwords_switched_off_are_not_revoked(tmp_path):
+    """WordPress then refuses a good password like a dead one, and takes it again later."""
+    api = mod("api")
+    fake, rt = setup(tmp_path, "wpbruecke_drafter")
+    api.sites_check(rt, {"group": 1})
+    refused_everywhere(fake)
+    fake.routes[("GET", "/wp-json/")] = FakeWP.j(200, {"name": "x", "namespaces": ["wp/v2"], "authentication": {}, "routes": {}})
+    assert api.site_revoke(rt, "s")[1]["revoked"] is False
+
+
+@pytest.mark.parametrize("code", ["rest_not_logged_in", "invalid_username", "incorrect_password"])
+def test_a_changed_user_name_does_not_make_a_password_revoked(tmp_path, code):
+    """XML-RPC is asked with the name the password was proven with, and there it still works."""
+    api = mod("api")
+    fake, rt = setup(tmp_path, "wpbruecke_drafter")
+    api.sites_check(rt, {"group": 1})
+    refused_everywhere(fake, code)
+    fake.routes[("POST", "/xmlrpc.php")] = (200, {}, xmlrpc.client.dumps(({"user_id": "2"},), methodresponse=True).encode())
+    real = rt.site
+    rt.site = lambda i: {**real(i), "login": "someone-else"}
+    assert api.site_revoke(rt, "s")[1]["revoked"] is False
+    asked = [r for r in fake.requests if r["path"] == "/xmlrpc.php"]
+    assert len(asked) == 1 and b"hermes" in asked[0]["body"] and b"someone-else" not in asked[0]["body"]
+
+
+def test_a_401_that_does_not_name_the_password_is_no_proof(tmp_path):
+    api = mod("api")
+    fake, rt = setup(tmp_path, "wpbruecke_drafter")
+    api.sites_check(rt, {"group": 1})  # a server that drops the login answers 401 too; the password still works
+    fake.routes[("DELETE", "/wp-json/wp/v2/users/me/application-passwords/u")] = \
+        FakeWP.j(401, {"code": "rest_not_logged_in", "message": "You are not currently logged in."})
+    assert api.site_revoke(rt, "s")[1]["revoked"] is False
 
 
 # --- tick ----------------------------------------------------------------------------------------

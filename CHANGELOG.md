@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.7.2
+
+Update all three halves together: Hermes plugin, Desktop half and WordPress connector 0.7.1.
+
+- **Update the WordPress connector to 0.7.1 on every site.** Download it on the WPBrücke page and install it over the old one.
+- **Update the Desktop half too.** With this version on the server, an older Desktop half can read the desk but not publish, schedule, apply or mark reviewed from it; the page says so. Cards in old chats show no picture until Desktop is updated.
+- **The page follows an update.** After an update, the server half of the WPBrücke page runs the new code as soon as you switch the plugin off and on. If the page still behaves as before, restart Hermes once.
+- **True disclosures.** The README names every host WPBrücke contacts, every program it starts and every folder it writes, says that the capture browser runs without Chromium's sandbox, which files outside the data folder are read, what the connector adds to WordPress, and who can put what live. The GenerateBlocks style file is now kept in the plugin's data folder; the old copy in `~/.cache/wpbruecke` can be deleted. The texts no longer promise that Hermes can upload local fonts.
+- **Edits through a patch text ask too.** The settings guard now reads every file a patch text names. Before, such an edit could change WPBrücke's own code or site files without the question, also in scheduled runs. A header the guard cannot read asks.
+- **A `hermes` command cannot hide from the settings question.** The guard now reads a command as the shell does: line breaks after a backslash, quotes inside a word, `$IFS`, braces, scripts handed to another shell. When a variable or a substitution hides what `hermes` is told to change, it asks. `plugins remove` under its other names and `plugins config` ask too. The question stays on its own lines and hides passwords, also in file names.
+- **The settings question names everything.** It lists every guarded file or folder a call touches and what happens to it, which Hermes setting a `hermes config set` changes, and every other `hermes` call that changes settings or this plugin. Before, it named only the first.
+- **Long tables no longer stall Hermes.** The settings guard checks a command with 1,000 rows of links and file names in under a second. Before, 100 rows took about 12 seconds and a longer list made Hermes refuse every tool for a minute.
+- **Turns Hermes starts by itself do not write.** When a background job finishes and wakes Hermes, for example, nothing is written to your sites. Hermes asks you to confirm in a message first.
+- **Apply never overwrites a colleague's edit.** When someone changed the live post after the copy was staged, Apply is refused and Hermes stages the change again. Copies staged before this update go by WordPress' save time.
+- **Apply puts every staged change live.** Featured image, categories, tags and address now reach the live post too, and only changed fields are written. The copy is deleted only after WordPress holds all of them; otherwise it stays and the answer names what is missing. GeneratePress page layout on a copy goes live through the WPBrücke Review screen, and Hermes says so. An address changed on the copy counts too: the last one asked for goes live.
+- **A mistyped category or tag changes nothing.** When WordPress does not have one of the names, Hermes sends none of that list, leaves the post's categories or tags as they are and names what is missing. Before, a mistyped name emptied the list on the draft. Apply takes a category or tag off the live post only when the staging asked for that.
+- **A change that is live is no longer reported as failed** when WordPress then cannot delete the copy or answer the read-back.
+- **A changed draft asks for a new review.** When Hermes changes a draft, a staged copy or a newsletter, or puts a form into a draft, its desk item waits again and the old screenshots no longer count.
+- **Only you can take a page off the do-not-touch list.** Hermes asks with a card, and scheduled runs are refused.
+- **One broken site file no longer stops the others.** Whatever one file holds, the site list, the page, the doctor, the settings sync and the watcher keep working for every other site. The message names the file and the reason. A save first checks that it can read the new file again, and leaves the old one in place when it cannot. While a file is broken, no second file is made for its address; when its address line cannot be read either, correct that file before you add a site.
+- **"Allow for this session" covers one change.** Allowing one change to a site's settings no longer allows every later one.
+- **The doctor no longer reports a version mismatch on a correct install.** It compares the connector on the site with the one this plugin ships, and names only what really needs an update.
+- **The page-build helper gets none of your keys and cannot hang.** After 30 seconds without an answer it is stopped with everything it started, and the build says so. A `node` that does not start without other variables, as some version managers install it, leaves the work to Chromium; the doctor names the reason.
+- **A product that is live is no longer reported as failed** when only its Germanized fields could not be saved. The answer keeps the product's id and names what is missing.
+- **Legal pages say what really protects them.** Without the WordPress connector nothing holds a legal page without text back, and Hermes now says so instead of promising it. A draft that loads a map, a video or a script from another host carries a note about consent. The README and the answer say that WPBrücke gives no legal advice.
+- **Publish acts only on the draft you are looking at.** On the review desk the open item no longer changes when the list is read again, so a draft Hermes writes meanwhile, or the next one after you published, cannot slide under the Publish button. Build run keeps its run on screen the same way, also after you switch the site. If the draft itself changed after you opened it, Publish, Schedule, Apply and Mark reviewed wait until you have looked at the new version, and the server refuses the old one. When WordPress cannot be read at your click, nothing is sent and the page asks you to try again. What you have seen, your half-written note, the date and the answer to your last click stay while the page reads again, through a profile switch and when Hermes misses an answer.
+- **Publish, Schedule and Apply stay on reviewed items.** Marking an item reviewed, or Hermes asking for your publish click, no longer moves it under Done without its buttons. An item Hermes asks for reads "Hermes asks you to publish".
+- **The desk stays fast.** Screenshots are scaled once instead of on every read, and the list holds the open items plus the 20 closed last. **Show N older** brings the rest.
+- **Discard.** Takes an item off the desk. Nothing is deleted in WordPress. A staged change you discarded cannot be published as a second page; when Hermes works on it again, it returns to the desk as a change of the same live page. If it shall be a page of its own, publish it in the WordPress editor.
+- **The page says what WordPress did not take.** After Apply, Publish or Schedule it names missing fields and what is left to do, instead of a plain "Applied". When the date you schedule is in the past, it says first that the post is live now.
+- **The desk opens on an item of its own.** After a profile switch or an old link it shows an item that is there, and Back returns to the one you had before. A draft that was turned into a page, or back, stays on the desk.
+- **A staged change from another Hermes profile is shown as one.** When only WordPress still knows which live page a copy belongs to, the desk no longer offers Publish for it and links to the review screen in WordPress. That screen names the live page and shows whether it changed since.
+- **A draft that only got SEO fields can be published from the desk.** Before, the desk offered Apply for it, which had no live page to go to.
+- **Mark reviewed names what stops the site**, for example an access level that is not confirmed or a revoked password.
+- **The desk's new buttons work with a keyboard and a screen reader.** Focus stays where you work, and a changed draft is announced.
+- **A staged copy you deleted is no longer called published.** It leaves the desk as discarded, unless the live post holds its text. A deleted draft stops counting as waiting.
+- **Remove stops when the password was not revoked.** The page offers **Try again** and **Remove anyway**, and the notice says that the password still has to be revoked in WordPress, also when you finish the removal after a visit to the settings and emptied the password there. A password you already revoked counts as revoked when WordPress confirms it, for which XML-RPC has to be on.
+
+**In the WordPress connector 0.7.1:**
+
+- **You apply only what you saw.** When a staged line, a draft or the live page behind a copy changes after you opened WPBrücke Review, the buttons there do nothing and ask you to look again. A copy can no longer be pointed at another live page once it is staged, and a font file that was replaced after staging is not installed.
+- **The review screen shows each line in full.** It lists everything the line writes, such as the full markup of an Element, whatever the line is called, and what an empty field removes. Only values a line type marks as secret stay hidden. Lines with markup start unfolded.
+- **The review screen names common ways to run code**: scripts, event handlers, embedded frames, redirects, and forms or stylesheets from another host. It cannot name every way, so read the markup before you apply it. Markup from a user who may not save scripts is cleaned when it is staged, and the line says what was removed.
+- **Preview links stay with your own drafts.** A preview link for staged site changes no longer opens another user's unpublished post.
+- **Apply copy on WPBrücke Review respects a colleague's edit.** When the live page was changed after the copy was staged, Apply is not offered. Plugins that show a default image in wp-admin no longer make an untouched page look changed.
+- **Forms no longer break the page they are put into.** Adding a contact or newsletter form damaged colours and quoted text in other blocks of that page. Elements, Global Styles, Conditions, menus and shop terms keep their backslashes too, also on Undo.
+- **Staging no longer stops for good after 200 lines.**
+- **One click on Undo undoes one Apply.** The screen names the lines it restores, and a second click from the same screen does nothing.
+- **Undo can be tried again.** It names the lines it could not restore and why, and keeps their old values. An Apply that is cut off keeps an Undo for the lines it wrote, and requests at the same time no longer overwrite each other.
+- **Changing a shipping price keeps your regions and carriers.** A shipping zone line changes only what it names, and the screen shows each method's title. When it is not clear which method a price is for, the line is refused. A method is removed only when Hermes says so, and the review line names it. Hermes no longer receives the settings of third-party shipping methods.
+- **An Element or Overlay keeps its content** when a line leaves the content out.
+- **Coupon descriptions keep their backslashes.**
+- **Live forms are named.** The approval card and the Fluent Forms screen say when a change reaches a published form, which visitors see at once.
+- **The connector readme lists everything that can go live** and every route.
+
 ## 0.7.1
 
 - **Direct link to Site 1–16 settings on `Settings → Plugins → WPBrücke`.** Added an **Open Site 1–16 settings** button in both the empty (`NoSites`) and connected-sites (`SettingsPageBody`) states of the Desktop settings page so Hermes's auto-generated Site 1–16 address, WordPress user, and application password form is one click away when the sidebar is hidden. No WordPress connector change (connector stays at `0.7.0`).

@@ -528,6 +528,11 @@ def draft_ticket(rt, site: dict, data: dict, send) -> dict:
     return out
 
 
+def _germanized_error(out: dict, done: str) -> dict:
+    return {"error": out.get("error"), "message": f"{done}, but its Germanized fields are not: {out.get('message')} "
+                                                  "Run product-germanized for them; do not send the product again."}
+
+
 def create_product(rt, site: dict, data: dict, send) -> dict:
     """woocommerce/product-create, then Germanized bridge (if given) and read back."""
     data = dict(data)
@@ -544,9 +549,10 @@ def create_product(rt, site: dict, data: dict, send) -> dict:
                     "permalink": product.get("permalink"), "product": product}
     if pid and isinstance(gzd, dict) and gzd:
         gzd_out = _apply_germanized_via_route(rt, site, pid, gzd, allow_live=True)
-        if not gzd_out.get("ok"):
-            return gzd_out
-        result["germanized"] = (gzd_out.get("result") or {}).get("germanized")
+        if gzd_out.get("ok"):
+            result["germanized"] = (gzd_out.get("result") or {}).get("germanized")
+        else:
+            result["germanized_error"] = _germanized_error(gzd_out, f"Product {pid} is created")
     if pid:
         back = read_back(rt, site, pid, sent=data)
         result["read_back"] = back
@@ -588,13 +594,16 @@ def update_product(rt, site: dict, data: dict, send) -> dict:
     else:
         out = {"ok": True, "sent": False}
         product = {}
-    gzd_result = None
+    gzd_result, gzd_error = None, None
     if isinstance(gzd, dict) and gzd:
         gzd_out = _apply_germanized_via_route(rt, site, pid, gzd, allow_live=True)
-        if not gzd_out.get("ok"):
+        if gzd_out.get("ok"):
+            gzd_result = (gzd_out.get("result") or {}).get("germanized")
+            out["sent"] = True
+        elif has_wc_changes:
+            gzd_error = _germanized_error(gzd_out, f"The other changes to product {pid} are saved")
+        else:
             return gzd_out
-        gzd_result = (gzd_out.get("result") or {}).get("germanized")
-        out["sent"] = True
     back = read_back(rt, site, pid, sent={k: v for k, v in data.items() if k not in ("id", "product_type_alias")},
                      before=before)
     result: dict = {"id": pid, "name": product.get("name") or (back.get("fields") or {}).get("name"),
@@ -602,6 +611,8 @@ def update_product(rt, site: dict, data: dict, send) -> dict:
                     "read_back": back, "product": product}
     if gzd_result is not None:
         result["germanized"] = gzd_result
+    if gzd_error is not None:
+        result["germanized_error"] = gzd_error
     if before is None:
         back["changed_note"] = "the product could not be read before the update, so changed is unknown"
     if used is not None:

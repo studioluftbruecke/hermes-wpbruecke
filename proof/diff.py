@@ -9,6 +9,8 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+from ..store import Store
+
 
 def diff_png(a: Path, b: Path, threshold: int = 24) -> dict:
     """Share of pixels whose strongest channel differs by more than `threshold` (0-255).
@@ -40,7 +42,15 @@ def diff_png(a: Path, b: Path, threshold: int = 24) -> dict:
 
 
 def thumbnail(png: Path, width: int = 360) -> bytes:
-    """The top of a screenshot scaled to `width`, as JPEG bytes (about 20 KB for a page)."""
+    """The top of a screenshot scaled to `width`, as JPEG bytes (about 20 KB for a page). Made once and kept
+    beside the screenshot; a newer screenshot under the same name gets a new one."""
+    kept = png.with_name(f"{png.stem}.thumb{int(width)}.jpg")
+    taken = png.stat().st_mtime_ns
+    try:
+        if kept.stat().st_mtime_ns >= taken:
+            return kept.read_bytes()
+    except OSError:
+        pass
     from PIL import Image
 
     with Image.open(png) as im:
@@ -52,4 +62,9 @@ def thumbnail(png: Path, width: int = 360) -> bytes:
     small = small.crop((0, 0, width, min(height, round(width * 1.25))))
     out = io.BytesIO()
     small.save(out, format="JPEG", quality=72, optimize=True)
-    return out.getvalue()
+    data = out.getvalue()
+    try:
+        Store.write_bytes(kept, data)
+    except OSError:
+        pass  # a full or read-only disk: the picture still shows, it is made again next time
+    return data

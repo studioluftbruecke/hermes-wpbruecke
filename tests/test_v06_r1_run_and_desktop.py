@@ -210,7 +210,7 @@ def test_rs52_doctor_version_sync_and_v06_features(tmp_path):
     rep_old = mod("tools.doctor").run(rt_old, "s")["sites"][0]
     ver_line_old = next((l for l in rep_old["lines"] if l.startswith("versions:")), "")
     assert ver_line_old, rep_old["lines"]
-    assert "0.4.0" in ver_line_old and ("mismatch" in ver_line_old.lower() or "update" in ver_line_old.lower())
+    assert "0.4.0" in ver_line_old and "update the connector on the site" in ver_line_old
     assert rep_old["versions"]["in_sync"] is False
 
     shipped = mod("connector_zip").CONNECTOR_VERSION
@@ -219,6 +219,12 @@ def test_rs52_doctor_version_sync_and_v06_features(tmp_path):
     ver_line_cur = next((l for l in rep_cur["lines"] if l.startswith("versions:")), "")
     assert ver_line_cur and shipped in ver_line_cur
     assert rep_cur["versions"]["connector_site"] == shipped
+    assert rep_cur["versions"]["in_sync"] is True and "update" not in ver_line_cur, ver_line_cur
+
+    _, rt_new = _setup_site(tmp_path / "new", connector="99.0.0")
+    rep_new = mod("tools.doctor").run(rt_new, "s")["sites"][0]
+    ver_line_new = next(l for l in rep_new["lines"] if l.startswith("versions:"))
+    assert rep_new["versions"]["in_sync"] is False and "update the WPBrücke plugin in Hermes" in ver_line_new
 
     features = mod("features")
     assert "changeset" in features.BY_KEY

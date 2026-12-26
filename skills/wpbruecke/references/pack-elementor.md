@@ -39,7 +39,7 @@ it is. Say that sentence when a request falls outside it; the person makes such 
    template (a Canvas page shows no theme header).
 4. At the publish level, `wp_draft action=apply item=<desk item>` copies the layout, title, excerpt, SEO
    fields, template and featured image onto the live page, clears Elementor's caches for it and moves the
-   copy to the trash; report `confirmed`, `content_matches` and `copy_deleted`. Below that level the person clicks
+   copy to the trash; report `confirmed`, `content_matches`, `copy_deleted` and any `not_applied`. Below that level the person clicks
    **Apply copy to the live post** on the connector's review screen (the desk links it); it runs the same apply.
 
 ## Refusals and what to do

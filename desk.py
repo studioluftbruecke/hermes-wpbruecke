@@ -6,13 +6,15 @@ Items live in ``desk/<id>.json`` through ``store.Store`` (atomic writes under th
     waiting ──review──▶ reviewed ──request_publish──▶ publish_requested
        │  ╲                │                               │
        │   changes──▶ changes_requested ──revise──▶ waiting │
-       ├──discard──▶ discarded                              │
+       ├──discard──▶ discarded  (also: deleted in WordPress)│
        └── live status read back from WordPress ──▶ published | scheduled (any open state)
        └── wp_draft apply at the Publish level ──▶ applied (staged copies)
 
+mark_changed puts any open item back to waiting without its proof: the draft's text is another one now.
 The person moves review, changes, discard and request_publish (the page's buttons); Hermes may add
 notes, revise (after changes were asked for) and request_publish ("ask for his publish click").
-Only a status read back from WordPress sets published or scheduled: the desk never claims it.
+Only a status read back from WordPress sets published or scheduled: the desk never claims it. A staged copy
+that is gone counts as applied only when its live post now holds what the copy held.
 
 Kind ``campaign`` (v0.5) is a FluentCRM email campaign the FluentCRM pack drafted: its edit link opens
 FluentCRM's campaign editor, where the person sends it, and its status is read back from FluentCRM
@@ -20,6 +22,8 @@ FluentCRM's campaign editor, where the person sends it, and its status is read b
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Optional
 
 from .store import Store, StoreError, check_id, new_id, now_iso
@@ -28,6 +32,7 @@ KINDS = ("new_post", "new_page", "staged_edit", "seo_fix", "build_page", "campai
 STATES = ("waiting", "changes_requested", "reviewed", "publish_requested", "published", "scheduled", "applied",
           "discarded")
 OPEN = ("waiting", "changes_requested", "reviewed", "publish_requested")
+STAGED = ("staged_edit", "seo_fix")
 ACTORS = ("hermes", "person")
 TRANSITIONS = {
     ("waiting", "review"): ("reviewed", ("person",)),
@@ -58,6 +63,36 @@ def edit_link(site_url: str, wp_id: Any) -> str:
 def campaign_link(site_url: str, campaign_id: Any) -> str:
     """FluentCRM's campaign editor for one campaign."""
     return f"{site_url.rstrip('/')}/wp-admin/admin.php?page=fluentcrm-admin#/email/campaigns/{int(campaign_id)}"
+
+
+def version(item: dict) -> str:
+    """Which text of the draft this item stands for: the page shows one version and publishes only that one.
+    WordPress' modified time covers an edit made there, the counter one Hermes made in the same second."""
+    return f"{int(item.get('revision') or 0)}-{item.get('live_modified') or 'unread'}"
+
+
+def _held(post: dict) -> Optional[dict]:
+    """What a staged copy holds, kept on its item to recognise it on the live post later. None without the
+    raw fields (a read outside the edit context)."""
+    from .tools.draft import SEO_META
+    raw = [(post.get(k) or {}).get("raw") for k in ("title", "content", "excerpt")]
+    if None in raw:
+        return None
+    raw += [post.get(k) for k in ("categories", "tags", "featured_media")]
+    meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
+    return {"text": hashlib.sha256(json.dumps(raw).encode()).hexdigest(),
+            "seo": {k: v for k, v in meta.items() if k in SEO_META and v}}
+
+
+def names_live(post: dict) -> int:
+    """The live post a draft names in WordPress as the one it is a copy of, whoever staged it; 0 for none."""
+    meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
+    named = str(meta.get("_wpbruecke_source") or "").strip()
+    return int(named) if named.isascii() and named.isdigit() and int(named) != post.get("id") else 0
+
+
+def is_gone(e: Any) -> bool:
+    return e.code == "rest_post_invalid_id" or e.status == 410
 
 
 class Desk:
@@ -99,6 +134,13 @@ class Desk:
     def find(self, site: str, wp_id: Any) -> Optional[dict]:
         for item in self.list(site=site):
             if str(item.get("wp_id")) == str(wp_id) and item.get("state") != "discarded":
+                return item
+        return None
+
+    def find_discarded(self, site: str, wp_id: Any) -> Optional[dict]:
+        """The item a person took off the desk last for this post: it still knows whether the post is a staged copy."""
+        for item in self.list(site=site, state="discarded"):
+            if item.get("kind") != "campaign" and str(item.get("wp_id")) == str(wp_id):  # campaigns count their own ids
                 return item
         return None
 
@@ -153,6 +195,17 @@ class Desk:
             self.store.write_json(self._path(item_id), item)
         return item
 
+    def mark_changed(self, item_id: str) -> dict:
+        """The draft was written again: what was reviewed or proven is no longer what WordPress holds."""
+        with self.store.lock("desk"):
+            item = self.require(item_id)
+            item["revision"] = int(item.get("revision") or 0) + 1
+            if item["state"] in OPEN:
+                item["state"], item["proof_id"] = "waiting", None
+            item["updated_at"] = now_iso()
+            self.store.write_json(self._path(item_id), item)
+        return item
+
     def note(self, item_id: str, by: str, text: str) -> dict:
         if not str(text or "").strip():
             raise DeskError("a note needs text")
@@ -163,23 +216,28 @@ class Desk:
             self.store.write_json(self._path(item_id), item)
         return item
 
-    def sync_live(self, item_id: str, wp_status: Optional[str], exists: bool = True, applied: bool = False) -> dict:
+    def sync_live(self, item_id: str, wp_status: Optional[str], exists: bool = True, applied: bool = False,
+                  modified: Optional[str] = None, held: Optional[dict] = None) -> dict:
         """Record what WordPress says now. Only this sets published or scheduled. ``applied``: the
-        connector's review screen copied this staged copy onto its live post (then trashed the copy)."""
+        connector's review screen copied this staged copy onto its live post (then trashed the copy).
+        ``modified``: the post's modified_gmt. ``held``: what a staged copy holds (_held)."""
         with self.store.lock("desk"):
             item = self.require(item_id)
             item["live_status"] = wp_status if exists else "gone"
+            if modified:
+                item["live_modified"] = modified
+            if held:
+                item["held"] = held
             if item["state"] in OPEN:
-                if applied and item["kind"] in ("staged_edit", "seo_fix"):
+                if applied and item["kind"] in STAGED:
                     item["state"] = "published"
                     item["live_status"] = "applied"
                 elif wp_status == "publish" or (item["kind"] == "campaign" and wp_status in CAMPAIGN_SENT):
                     item["state"] = "published"
                 elif wp_status == "future" or (item["kind"] == "campaign" and wp_status in CAMPAIGN_SCHEDULED):
                     item["state"] = "scheduled"
-                elif not exists and item["kind"] == "staged_edit":
-                    item["state"] = "published"  # the connector's Apply trashes the copy after applying it
-                    item["live_status"] = "applied"
+                elif not exists and item["kind"] != "campaign":
+                    item["state"] = "discarded"
             item["updated_at"] = now_iso()
             self.store.write_json(self._path(item_id), item)
         return item
@@ -188,34 +246,80 @@ class Desk:
         """A staged copy that wp_draft apply copied onto its live post (and deleted, read back)."""
         with self.store.lock("desk"):
             item = self.require(item_id)
-            if item["kind"] not in ("staged_edit", "seo_fix"):
+            if item["kind"] not in STAGED:
                 raise DeskError("only a staged copy can be applied")
             item["state"], item["live_status"], item["updated_at"] = "applied", "applied", now_iso()
             self.store.write_json(self._path(item_id), item)
         return item
 
     def read_back(self, client: Any, item: dict) -> dict:
-        """Ask WordPress for the item's post now and record it (sync_live). Raises WPError except 404/410."""
+        """Ask WordPress for the item's post now and record it (sync_live). Raises WPError, except when
+        WordPress says the post does not exist: any other 404 (its REST routes are off) says nothing about it."""
         from .client import WPError
         if item.get("kind") == "campaign":
             return self._read_back_campaign(client, item)
-        route = f"/wp-json/wp/v2/{item['wp_type']}s/{int(item['wp_id'])}"
-        kw = {"context": "edit"} if client.authenticated else {}
         try:
-            try:
-                post = client.get(route, _fields="id,status,meta", **kw)
-            except WPError as e:
-                # A drafts-only key may not open a post in edit context once someone published it:
-                # the public view of the same route still answers with its status.
-                if not kw or e.kind not in ("forbidden", "auth"):
-                    raise
-                post = client.get(route, _fields="id,status,meta")
+            post = self._post(client, item, item["wp_type"])
         except WPError as e:
-            if e.kind == "not_found" or (e.kind == "http" and e.status == 410):
-                return self.sync_live(item["id"], None, exists=False)
-            raise
+            if not is_gone(e):
+                raise
+            # A draft someone turned into a page (or back) is "invalid" on its old route: ask the other one.
+            other = {"post": "page", "page": "post"}.get(item["wp_type"])
+            try:
+                post = self._post(client, item, other) if other else None
+            except WPError as e:
+                if not is_gone(e):
+                    raise
+                post = None
+            if post is None:
+                return self.sync_live(item["id"], None, exists=False, applied=self._landed(client, item))
+            kind = f"new_{other}" if item["kind"] in ("new_post", "new_page") else item["kind"]
+            item = self.update(item["id"], wp_type=other, kind=kind)
         meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
-        return self.sync_live(item["id"], post.get("status"), applied=bool(meta.get("_wpbruecke_applied")))
+        if item["state"] in OPEN and item["kind"] in ("seo_fix", "new_post", "new_page") and not item.get("source_id"):
+            # 0.7.1 kept SEO fields on a draft that is not live as an SEO fix; a copy names its live post in WordPress.
+            live_id = names_live(post)
+            if live_id:  # kept on the item: whoever points the copy elsewhere later is refused at Apply
+                item = self.update(item["id"], source_id=live_id, source_by="wordpress",
+                                   kind="seo_fix" if item["kind"] == "seo_fix" else "staged_edit")
+            elif item["kind"] == "seo_fix":
+                item = self.update(item["id"], kind=f"new_{item['wp_type']}")
+        return self.sync_live(item["id"], post.get("status"), applied=bool(meta.get("_wpbruecke_applied")),
+                              modified=post.get("modified_gmt"), held=_held(post) if item["kind"] in STAGED else None)
+
+    @staticmethod
+    def _post(client: Any, item: dict, wp_type: str) -> dict:
+        from .client import WPError
+        route = f"/wp-json/wp/v2/{wp_type}s/{int(item['wp_id'])}"
+        kw = {"context": "edit"} if client.authenticated else {}
+        fields = "id,status,modified_gmt,meta"
+        if item["kind"] in STAGED:
+            fields += ",title,content,excerpt,categories,tags,featured_media"
+        try:
+            return client.get(route, _fields=fields, **kw)
+        except WPError as e:
+            # A drafts-only key may not open a post in edit context once someone published it:
+            # the public view of the same route still answers with its status.
+            if not kw or e.kind not in ("forbidden", "auth"):
+                raise
+            return client.get(route, _fields="id,status,modified_gmt,meta")
+
+    def _landed(self, client: Any, item: dict) -> bool:
+        """Whether the live post of a copy that is gone was saved after the copy and holds what the copy held."""
+        from .client import WPError
+        held = item.get("held")
+        if not held or not item.get("source_id"):
+            return False
+        try:
+            live = client.get(f"/wp-json/wp/v2/{item['wp_type']}s/{int(item['source_id'])}", context="edit",
+                              _fields="id,modified_gmt,meta,title,content,excerpt,categories,tags,featured_media")
+        except WPError as e:
+            if e.kind in ("not_found", "forbidden", "auth"):
+                return False
+            raise
+        now = _held(live)
+        return bool(now and now["text"] == held["text"] and str(live.get("modified_gmt")) > str(item.get("live_modified"))
+                    and all(now["seo"].get(k) == v for k, v in held["seo"].items()))
 
     def _read_back_campaign(self, client: Any, item: dict) -> dict:
         """FluentCRM's own status of the campaign (its campaign read, fcrm_read_emails)."""

@@ -32,7 +32,7 @@ import {
 // Optional SDK names are read from the namespace: Desktop's shim exports only the names it has, and a
 // named import of one it lacks fails this whole file at load.
 import * as sdkNs from '@hermes/plugin-sdk'
-import { Component, useEffect, useState } from 'react'
+import { Component, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'wpbruecke'
@@ -48,7 +48,7 @@ const ITEM_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const VIEWS = ['home', 'desk', 'seo', 'build', 'connect', 'settings', 'site']
 const LIMIT_LINE = 'Only the WordPress role holds against everything; anything with shell access on the Hermes host can read the stored password.'
 // The connector version this plugin ships (connector_zip.CONNECTOR_VERSION; a test holds them equal).
-const CONNECTOR_NEEDED = '0.7.0'
+const CONNECTOR_NEEDED = '0.7.1'
 const CONNECTOR_CLI = 'hermes wpbruecke connector-zip --out PATH'
 
 let pluginCtx = null
@@ -401,6 +401,8 @@ const useOverview = () => useRoute_(['overview'], '/overview', { refetchOnMount:
 const useGroups = () => useRoute_(['groups'], '/groups', { refetchOnMount: 'always' })
 const useSite = site => useRoute_(['site', site], '/sites/' + enc(site), { enabled: Boolean(site) })
 const useDesk = site => useRoute_(['desk', site || ''], '/desk' + (site ? '?site=' + enc(site) : ''))
+// Every closed item too, asked for once the person wants the older ones.
+const useOlderDesk = (site, enabled) => useRoute_(['desk', site || '', 'older'], '/desk?older=1' + (site ? '&site=' + enc(site) : ''), { enabled })
 const useDeskItem = item => useRoute_(['item', item], '/desk/' + enc(item), { enabled: Boolean(item) })
 const useSeo = site => useRoute_(['seo', site], '/seo?site=' + enc(site), { enabled: Boolean(site) })
 // The write log is read only while the Activity disclosure is open (it stays in the background, A35).
@@ -409,6 +411,56 @@ const useBuilds = (site, enabled) => useRoute_(['build', site], '/build?site=' +
 const useChangeset = site => useRoute_(['changeset', site], '/sites/' + enc(site) + '/changeset', { enabled: Boolean(site) })
 const useCaptures = site => useRoute_(['captures', site], '/sites/' + enc(site) + '/captures', { enabled: Boolean(site) })
 const useCompare = site => useRoute_(['compare', site], '/sites/' + enc(site) + '/compare', { enabled: Boolean(site) })
+
+// What the person has in hand: the entry each view shows, and per desk item what they saw, wrote and were told.
+// PageBody holds it, because a poll without an answer or a profile switch takes the views below it down, and a
+// view that starts afresh would count a draft nobody read as seen.
+//   pins    profile|view|site -> entry id
+//   items   desk item id -> { seen, asking, note, when, problem, actResult }
+//   unknown profile|item id -> true, for a link to an item that profile's desk does not have
+function useHeld() {
+  const [pins, setPins] = useState({})
+  const [items, setItems] = useState({})
+  const [unknown, setUnknown] = useState({})
+  return {
+    pins,
+    items,
+    unknown,
+    pin: (key, id) => setPins(prev => ({ ...prev, [key]: id })),
+    keep: (id, patch) => setItems(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })),
+    miss: key => setUnknown(prev => ({ ...prev, [key]: true })),
+    // The person goes somewhere: another view starts on its first entry, and answers to old clicks are dropped.
+    leave: (otherView, item) => {
+      if (otherView) setPins({})
+      setItems(prev => Object.fromEntries(Object.entries(prev).map(([id, x]) => [id, id === item ? x : { ...x, problem: null, actResult: null }])))
+    }
+  }
+}
+
+// The entry on screen: the chosen one, else the first of the list when it was first shown. It stays there
+// while the list is read again, so a button never comes to act on another entry than the one being read.
+// `scope` is the view and the site; another profile or site has its own entries.
+function usePinned(held, chosen, first, scope) {
+  const key = useProfile() + '|' + scope
+  const id = held.pins[key] || first || ''
+  useEffect(() => {
+    if (id !== (held.pins[key] || '')) held.pin(key, id)
+  }, [id, key, held.pins[key]])
+  return [chosen || id, next => held.pin(key, next)]
+}
+
+// Keyboard focus for a button that removes itself: the returned function names what gets it after the next render.
+function useFocusAfter() {
+  const next = useRef(null)
+  useEffect(() => {
+    const target = next.current && next.current.current
+    next.current = null
+    if (target) target.focus()
+  })
+  return ref => {
+    next.current = ref
+  }
+}
 
 function useInvalidate() {
   const client = useQueryClient()
@@ -546,12 +598,15 @@ const STATE = {
   waiting: ['waiting', 'wait'],
   changes_requested: ['changes asked', 'wait'],
   reviewed: ['reviewed', 'done'],
-  publish_requested: ['publish link opened', 'wait'],
+  publish_requested: ['Hermes asks you to publish', 'wait'],
   published: ['published', 'done'],
   scheduled: ['scheduled', 'done'],
+  applied: ['applied', 'done'],
   discarded: ['discarded', '']
 }
-const isOpen = item => item.state === 'waiting' || item.state === 'changes_requested'
+// The open states of desk.py (OPEN): the item still waits for the person.
+const OPEN_STATES = ['waiting', 'changes_requested', 'reviewed', 'publish_requested']
+const isOpen = item => OPEN_STATES.includes(item.state)
 const byWho = who => (who === 'person' ? 'You' : 'Hermes')
 const VERDICT = { match: 'match', differs: 'differs', not_proven: 'not proven' }
 const verdictOf = v => (VERDICT[v] ? v : 'not_proven')
@@ -573,6 +628,23 @@ const frameClass = w => ({ Desktop: '', Tablet: 'wpb-tablet', Mobile: 'wpb-mobil
 
 // A desk Publish, Schedule or Apply answer as one line: the route's sentence plus what WordPress reads
 // back (status, and the date of a scheduled post).
+const FIELD_WORDS = { title: 'title', content: 'text', excerpt: 'excerpt', featured_media: 'featured image', categories: 'categories', tags: 'tags', slug: 'address' }
+const fieldWord = f => FIELD_WORDS[f] || (/^meta\..*desc/.test(f) ? 'SEO description' : /^meta\..*title/.test(f) ? 'SEO title' : f)
+const sentence = s => {
+  const t = String(s || '').trim()
+  return t && t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.')
+}
+
+// What the server says about a write WordPress accepted: the headline, then what is missing or left to do.
+function writeResult(action, res) {
+  const missing = res.not_applied || []
+  const notes = [...(res.notes || []), res.note].filter(Boolean).map(n => sentence(missing.length ? n.replace(missing.join(', '), missing.map(fieldWord).join(', ')) : n))
+  if (res.confirmed !== false) return { ok: true, message: [readBack(action, res), ...notes].join(' ') }
+  const status = action !== 'apply' && res.read_back && res.read_back.status
+  const head = action === 'apply' ? 'WordPress has not confirmed the whole change.' : action === 'schedule' && status === 'publish' ? 'The post is live now.' : 'WordPress has not confirmed it' + (status ? ' and reads it back as ' + status : '') + '.'
+  return { ok: true, unsure: true, message: [head, ...(notes.length ? notes : ['Look at it in WordPress.'])].join(' ') }
+}
+
 function readBack(action, res) {
   const verb = { publish: 'Published', schedule: 'Scheduled', apply: 'Applied' }[action] || 'Done'
   const rb = (res && res.read_back) || {}
@@ -639,8 +711,8 @@ function useRoute() {
 
 // ── small pieces ─────────────────────────────────────────────────────────────────────────────────
 
-function Btn({ kind, onClick, disabled, children, title, test, icon, ext }) {
-  return el('button', { className: cx('wpb-btn', kind && 'wpb-btn-' + kind), disabled, onClick, title, type: 'button', 'data-test': test },
+function Btn({ kind, onClick, disabled, children, title, test, icon, ext, expanded, btnRef }) {
+  return el('button', { className: cx('wpb-btn', kind && 'wpb-btn-' + kind), disabled, onClick, title, type: 'button', 'data-test': test, 'aria-expanded': expanded, ref: btnRef },
     icon ? el(Codicon, { name: icon, size: '0.8rem' }) : null, children, ext ? ' ↗' : null)
 }
 
@@ -814,7 +886,7 @@ const ACTIVITY_WORDS = {
   stage_fix: 'SEO fix staged', set_brand: 'Brand colours staged', add_site: 'Site file added', update_site: 'Site file changed',
   restore_site: 'Site file restored', remove_site: 'Site file removed', add_public_site: 'Public site added',
   confirm_level: 'Access level confirmed', revoke_password: 'Application password revoked', mark_reviewed: 'Marked reviewed',
-  ask_changes: 'Changes asked for', note: 'Note added', request_publish: 'Publish asked for', record_user: 'WordPress user recorded'
+  ask_changes: 'Changes asked for', discard_item: 'Taken off the desk', note: 'Note added', request_publish: 'Publish asked for', record_user: 'WordPress user recorded'
 }
 
 function activityWho(who) {
@@ -1001,9 +1073,11 @@ function Fleet({ data, go }) {
 
 const FILTERS = [['all', 'All'], ['drafts', 'Drafts'], ['staged', 'Staged'], ['seo', 'SEO'], ['build', 'Build']]
 
-function Queue({ items, counts, filter, setFilter, selected, select, many }) {
+function Queue({ items, counts, filter, setFilter, selected, select, many, older, showOlder }) {
   const shown = items.filter(i => filter === 'all' || kindGroup(i) === filter)
-  return el('div', { className: 'wpb-panel', 'data-test': 'queue' },
+  const box = useRef(null)
+  const focusAfter = useFocusAfter()
+  return el('div', { className: 'wpb-panel', 'data-test': 'queue', ref: box, tabIndex: -1 },
     el('div', { className: 'wpb-qhead' },
       FILTERS.filter(([id]) => id !== 'build' || counts.build).map(([id, label]) =>
         el('button', { key: id, className: 'wpb-chip', 'aria-pressed': filter === id, onClick: () => setFilter(id), type: 'button', 'data-filter': id },
@@ -1017,7 +1091,8 @@ function Queue({ items, counts, filter, setFilter, selected, select, many }) {
           el('div', { className: 'wpb-r2' }, many ? el('span', {}, i.site) : null, el('span', {}, byWho(i.created_by) + ', ' + ago(i.created_at)), el('span', { className: cx('wpb-st', tone && 'wpb-st-' + tone) }, word)))
         return sep ? [sep, row] : row
       })
-      : el('div', { className: 'wpb-empty wpb-small wpb-muted' }, filter === 'all' ? 'Nothing on the desk.' : 'Nothing in this filter.'))
+      : el('div', { className: 'wpb-empty wpb-small wpb-muted' }, filter === 'all' ? 'Nothing on the desk.' : 'Nothing in this filter.'),
+    older > 0 ? el('div', { className: 'wpb-qhead', style: { borderBottom: 0 } }, el(Btn, { kind: 'ghost', onClick: () => { focusAfter(box); showOlder() }, test: 'show-older' }, 'Show ' + older + ' older')) : null)
 }
 
 function ReviewLinkResult({ result, editHref }) {
@@ -1033,26 +1108,31 @@ function ReviewLinkResult({ result, editHref }) {
     editHref ? el('div', {}, el(Btn, { onClick: () => openExternal(editHref), test: 'editor-link', ext: true }, 'Open in the WordPress editor')) : null)
 }
 
-function DeskDetail({ itemId, siteRow, go }) {
+function DeskDetail({ itemId, siteRow, go, held }) {
   const q = useDeskItem(itemId)
   const invalidate = useInvalidate()
   const [width, setWidth] = useState(null)
   const [linkResult, setLinkResult] = useState(null)
   const [linking, setLinking] = useState(null)
-  const [asking, setAsking] = useState(false)
-  const [note, setNote] = useState('')
+  const [discarding, setDiscarding] = useState(false)
   const [busy, setBusy] = useState(null)
-  const [problem, setProblem] = useState(null)
-  const [actResult, setActResult] = useState(null)
-  const [when, setWhen] = useState('')
+  const { asking = false, note = '', problem = null, actResult = null, when = '', seen = '' } = held.items[itemId] || {}
+  const setAsking = value => held.keep(itemId, { asking: value })
+  const setNote = value => held.keep(itemId, { note: value })
+  const setProblem = value => held.keep(itemId, { problem: value })
+  const setActResult = value => held.keep(itemId, { actResult: value })
+  const setWhen = value => held.keep(itemId, { when: value })
+  const setSeen = value => held.keep(itemId, { seen: value })
+  const box = useRef(null)
+  const primaryBtn = useRef(null)
+  const discardBtn = useRef(null)
+  const focusAfter = useFocusAfter()
   const job = useJob(() => invalidate())
+  // The version the person looks at. A poll that brings another one never replaces it by itself.
+  const version = (q.data && q.data.version) || ''
   useEffect(() => {
-    setLinkResult(null)
-    setAsking(false)
-    setNote('')
-    setProblem(null)
-    setActResult(null)
-  }, [itemId])
+    if (version && !seen && !q.isFetching) setSeen(version)
+  }, [version, seen, q.isFetching])
   if (!itemId) return el('div', { className: 'wpb-panel wpb-detail wpb-muted', 'data-test': 'detail' }, 'Pick an item on the left.')
   const guard = guardData(q, 'This item')
   if (guard) return el('div', { className: 'wpb-panel wpb-detail', 'data-test': 'detail' }, guard)
@@ -1071,6 +1151,7 @@ function DeskDetail({ itemId, siteRow, go }) {
   const edit = item.links && item.links.edit
   const open = isOpen(item)
   const staged = item.kind === 'staged_edit' || item.kind === 'seo_fix'
+  const changed = open && Boolean(seen) && seen !== version
 
   const reviewLink = async action => {
     setLinking(action)
@@ -1093,14 +1174,15 @@ function DeskDetail({ itemId, siteRow, go }) {
     setProblem(null)
     setActResult(null)
     try {
-      const body = action === 'schedule' ? { date: when } : {}
+      const body = { version: seen || version, ...(action === 'schedule' ? { date: when } : {}) }
       const res = await rest('/desk/' + enc(item.id) + '/' + action, { method: 'POST', body })
       if (!res || res.ok === false) setActResult({ ok: false, message: (res && res.message) || 'WordPress did not take it.' })
-      else setActResult({ ok: true, message: readBack(action, res) })
+      else setActResult(writeResult(action, res))
       invalidate()
     } catch (error) {
       const b = error.body || {}
       setActResult({ ok: false, message: b.message || error.message, level: /^level_/.test(String(b.error || '')), link: typeof b.review_link === 'string' ? b.review_link : (b.review_link && b.review_link.url) || null })
+      invalidate()
     } finally {
       setBusy(null)
     }
@@ -1109,8 +1191,24 @@ function DeskDetail({ itemId, siteRow, go }) {
     setBusy('review')
     setProblem(null)
     try {
-      const res = await rest('/desk/' + enc(item.id) + '/review', { method: 'POST', body: {} })
+      const res = await rest('/desk/' + enc(item.id) + '/review', { method: 'POST', body: { version: seen || version } })
       if (res && res.ok === false) setProblem(res.message)
+      invalidate()
+    } catch (error) {
+      setProblem(error.message)
+      invalidate()
+    } finally {
+      setBusy(null)
+    }
+  }
+  const discard = async () => {
+    setBusy('discard')
+    setProblem(null)
+    try {
+      const res = await rest('/desk/' + enc(item.id) + '/discard', { method: 'POST', body: {} })
+      if (res && res.ok === false) setProblem(res.message)
+      focusAfter(box)
+      setDiscarding(false)
       invalidate()
     } catch (error) {
       setProblem(error.message)
@@ -1141,11 +1239,11 @@ function DeskDetail({ itemId, siteRow, go }) {
   let primary
   if (canPublish && open) {
     primary = staged
-      ? el(Btn, { kind: 'primary', onClick: () => act('apply'), disabled: Boolean(busy), test: 'apply' }, busy === 'apply' ? 'Applying…' : 'Apply to the live ' + (item.wp_type || 'post'))
-      : el(Btn, { kind: 'primary', onClick: () => act('publish'), disabled: Boolean(busy), test: 'publish' }, busy === 'publish' ? 'Publishing…' : 'Publish now')
+      ? el(Btn, { kind: 'primary', onClick: () => act('apply'), disabled: Boolean(busy) || changed, test: 'apply', btnRef: primaryBtn }, busy === 'apply' ? 'Applying…' : 'Apply to the live ' + (item.wp_type || 'post'))
+      : el(Btn, { kind: 'primary', onClick: () => act('publish'), disabled: Boolean(busy) || changed, test: 'publish', btnRef: primaryBtn }, busy === 'publish' ? 'Publishing…' : 'Publish now')
   } else if (pub.can_link && open) {
     const action = staged ? 'apply' : 'publish'
-    primary = el(Btn, { kind: 'primary', onClick: () => reviewLink(action), disabled: Boolean(linking), test: 'review-link', title: 'Opens the review screen in wp-admin', ext: true }, linking ? 'Opening…' : 'Review in WordPress')
+    primary = el(Btn, { kind: 'primary', onClick: () => reviewLink(action), disabled: Boolean(linking), test: 'review-link', btnRef: primaryBtn, title: 'Opens the review screen in wp-admin', ext: true }, linking ? 'Opening…' : 'Review in WordPress')
   } else {
     primary = el(Btn, { kind: 'primary', onClick: () => openExternal(edit), disabled: !edit, test: 'open-editor', ext: true }, 'Open in WordPress')
   }
@@ -1157,7 +1255,7 @@ function DeskDetail({ itemId, siteRow, go }) {
       : siteRow && siteRow.level && (siteRow.effective === 'lowered' ? siteRow.level_in_force : siteRow.level) !== 'publish' ? 'This site\'s Hermes user cannot publish. Your own login publishes in WordPress.'
         : pub.why || ''
 
-  return el('div', { className: 'wpb-panel wpb-detail', 'data-test': 'detail', 'data-item': item.id },
+  return el('div', { className: 'wpb-panel wpb-detail', 'data-test': 'detail', 'data-item': item.id, ref: box, tabIndex: -1 },
     el('div', {},
       el('h2', { className: 'wpb-h2' }, item.title),
       el('div', { className: 'wpb-meta2' },
@@ -1199,17 +1297,29 @@ function DeskDetail({ itemId, siteRow, go }) {
       el('div', { className: 'wpb-pubrow' },
         el('b', { className: 'wpb-small' }, 'Publishing on ' + siteLabel),
         access ? el(Badge, { tone: access.tone }, 'Access: ' + access.text) : null),
-      pubWhy ? el('span', { className: 'wpb-xs wpb-muted', 'data-test': 'pub-why' }, pubWhy) : null,
+      open ? el('div', { className: 'wpb-stack', style: { gap: 10 }, role: 'status', 'aria-atomic': 'false' },
+        pubWhy ? el('span', { className: 'wpb-xs wpb-muted', 'data-test': 'pub-why' }, pubWhy) : null,
+        changed ? el('div', { className: 'wpb-notice', 'data-test': 'item-changed' },
+          el('span', {}, 'The draft changed after you opened it here. Look at the new version in WordPress or run the proof again.'),
+          el('div', { className: 'wpb-actions' },
+            el(Btn, { onClick: () => { focusAfter(primaryBtn); setSeen(version); setActResult(null); setProblem(null) }, test: 'seen-new' }, 'I have seen the new version'),
+            el(Btn, { onClick: () => openExternal(edit), disabled: !edit, ext: true }, 'Open in WordPress'))) : null) : null,
       el('div', { className: 'wpb-actions' },
         primary,
-        el(Btn, { onClick: () => setAsking(!asking), disabled: busy === 'changes', test: 'ask-changes' }, 'Ask for changes'),
-        el(Btn, { onClick: markReviewed, disabled: busy === 'review' || item.state === 'reviewed', test: 'mark-reviewed' }, item.state === 'reviewed' ? 'Reviewed ✓' : busy === 'review' ? 'Saving…' : 'Mark reviewed')),
+        open ? el(Btn, { onClick: () => setAsking(!asking), disabled: busy === 'changes', test: 'ask-changes' }, 'Ask for changes') : null,
+        item.state === 'waiting' || item.state === 'reviewed' ? el(Btn, { onClick: markReviewed, disabled: busy === 'review' || item.state === 'reviewed' || changed, test: 'mark-reviewed' }, item.state === 'reviewed' ? 'Reviewed ✓' : busy === 'review' ? 'Saving…' : 'Mark reviewed') : null,
+        open ? el(Btn, { kind: 'ghost', onClick: () => setDiscarding(!discarding), disabled: Boolean(busy), test: 'discard', expanded: discarding, btnRef: discardBtn }, 'Discard') : null),
+      open && discarding ? el('div', { className: 'wpb-notice', role: 'group', 'aria-label': 'Discard this item', 'data-test': 'discard-box' },
+        el('span', {}, 'Take this item off the desk? Nothing is deleted in WordPress. The desk cannot bring the item back.'),
+        el('div', { className: 'wpb-actions' },
+          el(Btn, { onClick: discard, disabled: Boolean(busy), test: 'discard-run' }, busy === 'discard' ? 'Discarding…' : 'Take it off the desk'),
+          el(Btn, { kind: 'ghost', onClick: () => { focusAfter(discardBtn); setDiscarding(false) }, test: 'discard-keep' }, 'Keep it'))) : null,
       canPublish && open && !staged ? el('div', { className: 'wpb-publine', 'data-test': 'schedule-box' },
         el('label', { className: 'wpb-xs wpb-muted', htmlFor: 'wpb-when-' + item.id }, 'Or schedule for'),
         el('input', { id: 'wpb-when-' + item.id, className: 'wpb-input', type: 'datetime-local', value: when, onChange: e => setWhen(e.target.value), 'data-test': 'schedule-date' }),
-        el(Btn, { onClick: () => act('schedule'), disabled: Boolean(busy) || !when, test: 'schedule' }, busy === 'schedule' ? 'Scheduling…' : 'Schedule'),
+        el(Btn, { onClick: () => act('schedule'), disabled: Boolean(busy) || changed || !when, test: 'schedule' }, busy === 'schedule' ? 'Scheduling…' : 'Schedule'),
         el('span', { className: 'wpb-xs wpb-muted' }, 'in the site\'s own time zone')) : null,
-      actResult ? el('div', { className: cx('wpb-notice', actResult.ok ? 'wpb-info' : actResult.level ? '' : 'wpb-bad'), 'data-test': actResult.ok ? 'act-done' : 'act-refused' },
+      actResult ? el('div', { className: cx('wpb-notice', actResult.ok ? !actResult.unsure && 'wpb-info' : !actResult.level && 'wpb-bad'), role: 'status', 'data-test': actResult.ok ? 'act-done' : 'act-refused' },
         el('span', {}, actResult.message),
         !actResult.ok && (actResult.link || edit) ? el('div', {}, el(Btn, { onClick: () => (actResult.link ? openExternal(actResult.link) : reviewLink(staged ? 'apply' : 'publish')), test: 'act-review-link', ext: true }, 'Review in WordPress')) : null) : null,
       asking ? el('div', { className: 'wpb-stack', style: { gap: 6 }, 'data-test': 'changes-box' },
@@ -1229,26 +1339,41 @@ function SitePicker({ sites, value, onChange, allLabel }) {
     sites.map(s => el('option', { key: s.id, value: s.id }, s.label + ' (' + host_(s.url) + ')')))
 }
 
-function Desk({ route, go, overview, many }) {
+function Desk({ route, go, overview, many, held }) {
   const siteFilter = many ? route.site : ''
   const q = useDesk(siteFilter)
   const [filter, setFilter] = useState('all')
+  const [older, setOlder] = useState(false)
+  const all = useOlderDesk(siteFilter, older)
+  const listed = (older && all.data) || q.data || {}
+  const items = [...(listed.items || [])].sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)))
+  // An old link, or an item of the profile that was open before: this desk has no such item.
+  // The answer is kept, because a query without data forgets its error each time it is read again.
+  const link = useProfile() + '|' + route.item
+  // A listed item is there: the 404 came from Hermes, say while the plugin was switched off and on.
+  const there = items.some(i => i.id === route.item)
+  const known = held.unknown[link] && !there
+  const asked = useDeskItem(known ? '' : route.item)
+  const missing = Boolean(route.item) && !there && asked.isError && asked.error.status === 404
+  useEffect(() => {
+    if (missing) held.miss(link)
+  }, [missing, link])
+  const unknown = known || missing
+  const [selected] = usePinned(held, unknown ? '' : route.item, items.length ? items[0].id : '', 'desk|' + siteFilter)
   const guard = guardData(q, 'The review desk')
   const rows = overview.sites || []
   const head = el('div', { className: 'wpb-lede' },
     el('h2', { className: 'wpb-h2' }, 'Review desk: only you sign off'),
     el('p', {}, 'Drafts, staged changes and SEO fixes with screenshots at every width and their proof.'),
-    many ? el(SitePicker, { sites: rows, value: route.site, allLabel: 'All sites', onChange: site => go({ view: 'desk', site }) }) : null)
+    many ? el(SitePicker, { sites: rows, value: route.site, allLabel: 'All sites', onChange: site => { setOlder(false); go({ view: 'desk', site }) } }) : null)
   if (guard) return el('div', {}, head, guard)
-  const items = [...(q.data.items || [])].sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)))
   const counts = q.data.counts || {}
-  const visible = items.filter(i => filter === 'all' || kindGroup(i) === filter)
-  const selected = visible.some(i => i.id === route.item) ? route.item : (visible[0] && visible[0].id) || ''
   const item = items.find(i => i.id === selected)
   return el('div', { 'data-test': 'desk' }, head,
+    unknown ? el('div', { className: 'wpb-notice', role: 'status', style: { marginBottom: 10 }, 'data-test': 'item-unknown' }, 'The item this link names is not on this desk.' + (selected ? ' Another item is shown.' : '')) : null,
     el('div', { className: 'wpb-desk' },
-      el(Queue, { items, counts, filter, setFilter, selected, select: id => go({ view: 'desk', site: route.site, item: id }), many }),
-      el(DeskDetail, { key: selected, itemId: selected, siteRow: item ? rows.find(r => r.id === item.site) : null, go })))
+      el(Queue, { items, counts, filter, setFilter, selected, select: id => go({ view: 'desk', site: route.site, item: id }), many, older: older ? 0 : listed.older, showOlder: () => setOlder(true) }),
+      el(DeskDetail, { key: selected, itemId: selected, siteRow: item ? rows.find(r => r.id === item.site) : null, go, held })))
 }
 
 // ── SEO ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1518,7 +1643,7 @@ function BuildRun({ run, siteRow, siteData, patch, changesetQ, capturesQ, compar
       el(CaptureComparePanel, { capturesQ, compareQ })))
 }
 
-function BuildView({ site, siteRow, sites, go }) {
+function BuildView({ site, siteRow, sites, go, held }) {
   const s = useSite(site)
   const siteData = (s.data && s.data.site) || null
   const packOn = Boolean(siteData && siteData.packs && siteData.packs.generatepress)
@@ -1527,7 +1652,8 @@ function BuildView({ site, siteRow, sites, go }) {
   const capturesQ = useCaptures(site)
   const compareQ = useCompare(site)
   const patch = useSitePatch(site)
-  const [selectedRunId, setSelectedRunId] = useState('')
+  const runs = [...((b.data && b.data.runs) || [])].sort((x, y) => String(y.updated_at).localeCompare(String(x.updated_at)))
+  const [runId, pickRun] = usePinned(held, '', runs.length ? runs[0].id : '', 'build|' + site)
   const head = el('div', { className: 'wpb-lede' }, el('h2', { className: 'wpb-h2' }, 'Build run & site change set'),
     el('p', {}, 'Build runs use the optional GeneratePress pack; site change sets and captures work on any connected site.'),
     el(SitePicker, { sites, value: site, onChange: x => go({ view: 'build', site: x }) }))
@@ -1545,11 +1671,10 @@ function BuildView({ site, siteRow, sites, go }) {
           el(ChangesetPanel, { site, q: changesetQ }),
           el(CaptureComparePanel, { capturesQ, compareQ }))))
   }
-  const runs = [...((b.data && b.data.runs) || [])].sort((x, y) => String(y.updated_at).localeCompare(String(x.updated_at)))
-  const run = runs.find(r => r.id === selectedRunId) || runs[0] || null
+  const run = runs.find(r => r.id === runId) || runs[0] || null
   return el('div', { 'data-test': 'build', className: 'wpb-stack' }, head,
     runs.length > 1 ? el('div', { className: 'wpb-actions', 'data-test': 'run-list' },
-      runs.map(r => el(Btn, { key: r.id, kind: run && r.id === run.id ? 'primary' : null, onClick: () => setSelectedRunId(r.id), test: 'run-select' }, (r.brief && r.brief.name) || r.id))) : null,
+      runs.map(r => el(Btn, { key: r.id, kind: run && r.id === run.id ? 'primary' : null, onClick: () => pickRun(r.id), test: 'run-select' }, (r.brief && r.brief.name) || r.id))) : null,
     b.isLoading ? el(Loading, {}) : b.isError ? el(QueryProblem, { q: b, what: 'The build runs' })
       : run ? el(BuildRun, { key: run.id, run, siteRow, siteData, patch, changesetQ, capturesQ, compareQ })
         : el('div', { className: 'wpb-grid2' },
@@ -1574,7 +1699,7 @@ const SETTLED = ['confirmed', 'lowered', 'checking']
 // (the module outlives the page, so an answer that lands while the settings are open still counts).
 const CHECKED_KEY = 'checked'
 const LIVE_KEY = 'live'
-const $conn = atom({ checked: {}, live: {}, running: {}, errors: {}, removed: [] })
+const $conn = atom({ checked: {}, live: {}, running: {}, errors: {}, removed: [], unrevoked: {} })
 
 function loadChecked(ctx) {
   try {
@@ -1790,13 +1915,31 @@ function ConfirmBlock({ g, check, again, after, recheck, extra }) {
     el(Limit, {}))
 }
 
+const REVOKE_PATH = 'Users, hermes, Application Passwords, Revoke'
+
+// A revoke that failed, per group: the notice names it also when the person comes back from the settings and
+// finishes the removal there. It counts for the password it was about, also when that field is empty by then.
+function noteRevoke(profile, g, step) {
+  patchConn({ unrevoked: { ...$conn.get().unrevoked, [groupKey(profile, g.n)]: step.status === 'fail' ? { fp: g.fp, step } : null } })
+}
+
+function noteRemoved(profile, g, label, steps) {
+  const open = $conn.get().unrevoked[groupKey(profile, g.n)]
+  const all = open && (!g.fp || g.fp === open.fp) && !steps.some(s => s.key === 'revoke') ? [open.step, ...steps] : steps
+  patchConn({ unrevoked: { ...$conn.get().unrevoked, [groupKey(profile, g.n)]: null }, removed: [{ n: g.n, label, steps: all, at: Date.now() }, ...$conn.get().removed].slice(0, 3) })
+}
+
 function RemovePanel({ g, siteId, label, profile, href, after, close }) {
   const keyed = g.state === 'paired' || Boolean(g.check && g.check.username)
   const [revoke, setRevoke] = useState(keyed)
   const [steps, setSteps] = useState([])
   const [busy, setBusy] = useState(false)
   const [manual, setManual] = useState(false)
+  const box = useRef(null)
+  const focusAfter = useFocusAfter()
   const n = g.n
+  const revokeStep = steps.find(s => s.key === 'revoke')
+  const blocked = !busy && Boolean(revokeStep) && revokeStep.status === 'fail' && steps.length === 1
   const put = (key, status, text) => setSteps(prev => {
     const at = prev.findIndex(s => s.key === key)
     const next = [...prev]
@@ -1804,13 +1947,10 @@ function RemovePanel({ g, siteId, label, profile, href, after, close }) {
     else next.push({ key, status, text })
     return next
   })
-  const done = list => {
-    patchConn({ removed: [{ n, label, steps: list, at: Date.now() }, ...$conn.get().removed].slice(0, 3) })
-  }
-  const run = async () => {
+  const run = async anyway => {
     setBusy(true)
     setManual(false)
-    const log_ = []
+    const log_ = revokeStep ? [revokeStep] : []
     const say = (key, status, text) => {
       put(key, status, text)
       const at = log_.findIndex(s => s.key === key)
@@ -1818,14 +1958,24 @@ function RemovePanel({ g, siteId, label, profile, href, after, close }) {
       else log_.push({ key, status, text })
     }
     // 1. revoke at WordPress (optional): what actually ends the password
-    if (revoke) {
+    const settled = revokeStep && (revokeStep.status === 'ok' || steps.length > 1)
+    if (revoke && !anyway && !settled) {
+      let revoked = false
       say('revoke', 'run', 'Revoking the password in WordPress.')
       try {
         const r = await rest('/sites/' + enc(siteId) + '/revoke', { method: 'POST', body: {} })
-        say('revoke', r && r.revoked ? 'ok' : 'fail', (r && r.message) || (r && r.revoked ? 'Revoked in WordPress.' : 'WordPress did not revoke it.'))
+        revoked = Boolean(r && r.revoked)
+        say('revoke', revoked ? 'ok' : 'fail', (r && r.message) || (revoked ? 'Revoked in WordPress.' : 'WordPress did not revoke it.'))
       } catch (e) {
         const missing = e.status === 404 && !(e.body && e.body.message && e.body.error !== 'not_found')
-        say('revoke', 'fail', missing ? 'This WPBrücke cannot revoke yet. In WordPress: Users, hermes, Application Passwords, Revoke.' : (e.body && e.body.message) || e.message)
+        say('revoke', 'fail', missing ? 'This WPBrücke cannot revoke yet.' : (e.body && e.body.message) || e.message)
+      }
+      noteRevoke(profile, g, log_.find(s => s.key === 'revoke'))
+      if (!revoked) {
+        // With the group emptied Hermes could not revoke it any more, so the person decides first.
+        setBusy(false)
+        after()
+        return
       }
     }
     // 2. empty the group through Desktop's own settings door
@@ -1854,7 +2004,7 @@ function RemovePanel({ g, siteId, label, profile, href, after, close }) {
       try {
         await rest('/sites/' + enc(siteId), { method: 'DELETE' })
         say('delete', 'ok', 'Site file removed. Its saved versions stay in the history.')
-        done(log_)
+        noteRemoved(profile, g, label, log_)
       } catch (e) {
         say('delete', 'fail', (e.body && e.body.message) || e.message)
       }
@@ -1862,17 +2012,19 @@ function RemovePanel({ g, siteId, label, profile, href, after, close }) {
     setBusy(false)
     after()
   }
-  return el('div', { className: 'wpb-stack', style: { gap: 8 }, 'data-test': 'remove-panel' },
+  return el('div', { className: 'wpb-stack', style: { gap: 8 }, ref: box, tabIndex: -1, 'data-test': 'remove-panel' },
     el('b', { className: 'wpb-small' }, 'Remove ' + label + ' from Hermes'),
     keyed ? el('label', { className: 'wpb-check-box' },
-      el('input', { type: 'checkbox', checked: revoke, onChange: e => setRevoke(e.target.checked), disabled: busy, 'data-test': 'revoke-box' }),
+      el('input', { type: 'checkbox', checked: revoke, onChange: e => setRevoke(e.target.checked), disabled: busy || Boolean(revokeStep), 'data-test': 'revoke-box' }),
       el('span', {}, 'Revoke the password in WordPress')) : null,
     el('span', { className: 'wpb-xs wpb-muted' }, 'Hermes keeps the site file\'s saved versions. Nothing else changes on WordPress.'),
     steps.length ? el('div', { className: 'wpb-steps', 'data-test': 'remove-steps' },
       steps.map(s => el('div', { key: s.key, 'data-step': s.key, 'data-status': s.status },
         el('span', { className: 'wpb-mk wpb-mk-' + s.status }, { run: 'now', ok: 'done', fail: 'stop' }[s.status]), el('span', {}, s.text)))) : null,
+    blocked ? el('div', { className: 'wpb-notice', role: 'status', 'data-test': 'revoke-failed' }, 'The password was not revoked and may still open this site. Nothing was removed. Try again, or remove the site anyway and revoke the password yourself in WordPress: ' + REVOKE_PATH + '.') : null,
     el('div', { className: 'wpb-actions' },
-      el(Btn, { kind: 'primary', onClick: run, disabled: busy, test: 'remove-run' }, busy ? 'Removing…' : steps.length ? 'Try again' : 'Remove'),
+      el(Btn, { kind: 'primary', onClick: () => run(false), disabled: busy, test: 'remove-run' }, busy ? 'Removing…' : steps.length ? 'Try again' : 'Remove'),
+      blocked ? el(Btn, { onClick: () => { focusAfter(box); run(true) }, test: 'remove-anyway' }, 'Remove anyway') : null,
       manual ? el(Btn, { onClick: () => host.navigate(href), test: 'remove-settings' }, 'Open the settings') : null,
       el(Btn, { kind: 'ghost', onClick: close, disabled: busy }, 'Cancel')))
 }
@@ -1893,7 +2045,7 @@ function GroupCard({ g, row, profile, href }) {
     setFinishing({ busy: true })
     try {
       await rest('/sites/' + enc(siteId), { method: 'DELETE' })
-      patchConn({ removed: [{ n: g.n, label, steps: [{ key: 'delete', status: 'ok', text: 'Site file removed. Its saved versions stay in the history.' }], at: Date.now() }, ...$conn.get().removed].slice(0, 3) })
+      noteRemoved(profile, g, label, [{ key: 'delete', status: 'ok', text: 'Site file removed. Its saved versions stay in the history.' }])
       setFinishing(null)
     } catch (e) {
       setFinishing({ error: (e.body && e.body.message) || e.message })
@@ -2077,8 +2229,10 @@ function Removed() {
   const conn = useConn()
   if (!conn.removed.length) return null
   return el('div', { className: 'wpb-stack', style: { gap: 8 } },
-    conn.removed.map(r => el('div', { key: r.at, className: 'wpb-notice wpb-info', 'data-test': 'removed' },
-      el('span', {}, el('b', {}, 'Removed ' + r.label + '. '), r.steps.map(s => s.text).join(' ')),
+    conn.removed.map(r => el('div', { key: r.at, className: cx('wpb-notice', !r.steps.some(s => s.status === 'fail') && 'wpb-info'), 'data-test': 'removed' },
+      el('span', {}, el('b', {}, 'Removed ' + r.label + '. '), r.steps.filter(s => s.status !== 'fail').map(s => s.text).join(' ')),
+      r.steps.some(s => s.key === 'revoke' && s.status === 'fail')
+        ? el('span', {}, el('b', {}, 'The password was not revoked by Hermes. '), 'Unless you already did, revoke it in WordPress: ' + REVOKE_PATH + '.') : null,
       el('div', {}, el(Btn, { kind: 'ghost', onClick: () => patchConn({ removed: $conn.get().removed.filter(x => x.at !== r.at) }) }, 'Dismiss')))))
 }
 
@@ -2350,7 +2504,12 @@ function PageBody() {
   useAutoCheck(gq, q.data)
   const conn = useConn()
   const profile = useProfile()
-  const [route, go] = useRoute()
+  const [route, navigate] = useRoute()
+  const held = useHeld()
+  const go = next => {
+    held.leave((next.view || 'home') !== route.view, next.item)
+    navigate(next)
+  }
   const data = q.data
   useEffect(() => {
     if (data && data.ok !== false) showCount(data)
@@ -2367,9 +2526,9 @@ function PageBody() {
     const siteRow = rowOf(site)
     const needsFor = id => (data.needs_you || []).filter(n => !n.site || n.site === id)
     let view
-    if (route.view === 'desk') view = el(Desk, { route, go, overview: data, many: mode === 'many' })
+    if (route.view === 'desk') view = el(Desk, { route, go, overview: data, many: mode === 'many', held })
     else if (route.view === 'seo') view = el(SeoView, { site, siteRow, sites, go })
-    else if (route.view === 'build') view = el(BuildView, { site, siteRow, sites, go })
+    else if (route.view === 'build') view = el(BuildView, { site, siteRow, sites, go, held })
     else if (route.view === 'connect') view = el(ConnectView, { q: gq, overview: data, go })
     else if (route.view === 'settings') view = el(SettingsView, { site, siteRow, sites, go })
     else if (mode === 'one' || route.view === 'site') view = el(SiteHome, { row: siteRow, needs: mode === 'one' ? data.needs_you || [] : needsFor(site), go, many: mode === 'many' })
@@ -2459,7 +2618,7 @@ function WpDraftCard({ attrs, streaming }) {
   const id = String((attrs && attrs.id) || '')
   const valid = SITE_RE.test(site) && /^\d{1,12}$/.test(id)
   const profile = useProfile()
-  const q = useQuery({ queryKey: qk(profile, 'desk', site), queryFn: () => rest('/desk?site=' + enc(site)), enabled: valid && !streaming, refetchInterval: POLL_MS, staleTime: 10000, retry: retryOnce })
+  const q = useQuery({ queryKey: qk(profile, 'desk', site, 'post', id), queryFn: () => rest('/desk?site=' + enc(site) + '&post=' + id), enabled: valid && !streaming, refetchInterval: POLL_MS, staleTime: 10000, retry: retryOnce })
   if (!valid) return el('span', { className: 'wpb-scope wpb-xs wpb-muted', 'data-test': 'wp-draft-invalid' }, 'wp-draft: needs site="<site id>" and id="<post number>"')
   const frame = (thumbNode, ...body) => el('div', { className: 'wpb-scope wpb-dcard', 'data-test': 'wp-draft' }, el('div', { className: 'wpb-th' }, thumbNode), el('div', { className: 'wpb-bd' }, ...body))
   const foot = el('span', { className: 'wpb-xs wpb-muted wpb-mono' }, 'wp-draft · ' + site + '/' + id)

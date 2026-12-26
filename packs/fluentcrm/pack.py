@@ -293,8 +293,11 @@ def run_draft(rt, site: dict, data: dict, send) -> dict:
     res = out.get("result") if isinstance(out.get("result"), dict) else {}
     cid = res.get("campaign_id")
     if out.get("ok") and isinstance(cid, int):
+        from ...desk import Desk
+        from ...tools.draft import mark_changed
         try:
             out["desk_item"] = _desk_item(rt, site, cid, str(res.get("title") or data.get("title") or ""))
+            mark_changed(Desk(rt.store), Desk(rt.store).get(out["desk_item"]))
         except Exception:  # the draft is saved; a desk failure must not hide that
             out["desk_item"] = None
         out["editor_url"] = editor_url(site, cid)

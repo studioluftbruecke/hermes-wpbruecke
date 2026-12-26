@@ -89,6 +89,7 @@ class TrackFWP(FakeWP):
         self.ff_calls: list[dict] = []
         self.fcrm_calls: list[dict] = []
         self._token_seq = 0
+        self.form_status = {}  # what a current connector adds to a preview; empty: an older one
         self._tokens: dict[str, dict] = {}
         self._form_seq = 10
         self._list_seq = 20
@@ -117,6 +118,8 @@ class TrackFWP(FakeWP):
 
     def _mint(self, op: str, preview: dict) -> dict:
         self._token_seq += 1
+        if preview.get("form_id") in self.form_status:
+            preview["form_status"] = self.form_status[preview["form_id"]]
         tok = f"tok_{op}_{self._token_seq}"
         self._tokens[tok] = {"op": op, "preview": preview}
         return {
@@ -336,6 +339,24 @@ def test_two_step_confirm_single_call_runs_dry_run_for_card_and_sends_token_on_a
     assert not fake.ff_calls[1]["body"].get("dry_run")
 
 
+@pytest.mark.parametrize("op, data", [
+    ("update-form-fields", {"fields": [{"type": "email", "label": "Email"}]}),
+    ("update-form-styling", {"styler_theme": "ffs_inherit_theme"}),
+    ("fluentform/upsert-email-notification", {"name": "To us", "send_to_email": "inbox@example.test"}),
+])
+def test_the_card_says_whether_visitors_see_the_change_at_once(tmp_path, op, data):
+    fake, rt = _setup(tmp_path)
+    fake.form_status = {12: "published", 13: "unpublished"}
+    said = {}
+    for form_id in (12, 13, 14):
+        verdict, _out = PackTurn(rt).call("fluentforms", op, {"form_id": form_id, **data}, approve=False)
+        said[form_id] = verdict["message"].splitlines()[1]
+    assert "This form is LIVE: visitors see the change at once." in said[12]
+    assert "This form is not published" in said[13] and "LIVE" not in said[13]
+    # A connector before 0.7.1 does not say it: the card must not sound safe.
+    assert "If this form is published, visitors see the change at once." in said[14]
+
+
 def test_two_step_confirm_denied_card_never_executes_confirm(tmp_path):
     fake, rt = _setup(tmp_path)
     turn = PackTurn(rt)
@@ -553,9 +574,10 @@ function register_rest_route($ns, $route, $args) { $GLOBALS['routes'][$ns . $rou
 function wpbruecke_rest_can_edit_posts() { return is_user_logged_in() && current_user_can('edit_posts'); }
 function get_post($id) { return $GLOBALS['posts'][(int)$id] ?? null; }
 function get_post_meta($id, $k, $s = false) { return $GLOBALS['postmeta'][(int)$id][$k] ?? ''; }
+function wp_slash($v) { return is_string($v) ? addslashes($v) : $v; }
 function wp_update_post($arr) {
     $id = (int)$arr['ID'];
-    $GLOBALS['posts'][$id]->post_content = $arr['post_content'];
+    $GLOBALS['posts'][$id]->post_content = stripslashes($arr['post_content']);
     return $id;
 }
 function wp_insert_post($arr) {
@@ -576,7 +598,7 @@ class StubWPDB {
         return 0;
     }
     public function get_var($sql) {
-        if (preg_match('/_wpbruecke_honeypot.*form_id\s*=\s*(\d+)/', $sql, $m)) {
+        if (preg_match('/form_id\s*=\s*(\d+).*_wpbruecke_honeypot/', $sql, $m)) {
             return $GLOBALS['ff_meta'][(int)$m[1]]['_wpbruecke_honeypot'] ?? null;
         }
         return null;

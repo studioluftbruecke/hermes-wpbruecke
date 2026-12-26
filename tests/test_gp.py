@@ -7,6 +7,8 @@ import pytest
 
 from wpb_fakes import mod
 
+pytestmark = pytest.mark.usefixtures("styles_cache")
+
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures"
 BRAND = {"colors": [{"slug": "accent", "name": "Accent", "color": "#C4472B"},
                     {"slug": "base", "name": "Base", "color": "#F7F3EC"},

@@ -304,7 +304,8 @@ def test_the_persons_publish_click_logs_a_line(tmp_path):
     fake, rt = setup(tmp_path)
     draft, _ = handlers(rt, fake)
     out = json.loads(draft({"site": "s", "action": "create", "title": "Launch day"}))
-    status, body = mod("api").desk_act(rt, out["desk_item"], "publish")
+    shown = mod("api").desk_item(rt, out["desk_item"])[1]["version"]
+    status, body = mod("api").desk_act(rt, out["desk_item"], "publish", {"version": shown})
     assert status == 200
     line = site_lines(rt)[-1]
     assert (line["tool"], line["action"], line["who"], line["lane"], line["label"]) == \
@@ -367,7 +368,8 @@ def test_site_file_changes_desk_notes_and_page_clicks_log(tmp_path):
     assert refused["ok"] is False
     item = json.loads(draft({"site": "s", "action": "create", "title": "Note me"}))["desk_item"]
     assert json.loads(desk({"action": "note", "item": item, "text": "check the intro"}))["ok"]
-    assert mod("api").desk_review(rt, item)[0] == 200
+    shown = {"version": mod("api").desk_item(rt, item)[1]["version"]}
+    assert mod("api").desk_review(rt, item, shown)[0] == 200
     assert mod("api").site_patch(rt, "s", {"changes": {"label": "Shop 2"}})[0] == 200
     rows = [(l["tool"], l["action"], l["result"]) for l in site_lines(rt)]
     assert rows == [("wp_sites", "update_site", "ok"), ("wp_sites", "update_site", "refused"),

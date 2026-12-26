@@ -66,7 +66,7 @@ function wpbruecke_ff_ops() {
 		),
 		'update-form-fields'                   => array(
 			'ability' => 'fluentform/update-form-fields',
-			'label'   => __( 'Update single-step form fields', 'wpbruecke-connector' ),
+			'label'   => __( 'Update single-step form fields, also of live forms: visitors see it at once', 'wpbruecke-connector' ),
 			'write'   => true,
 		),
 		'get-form-styling'                     => array(
@@ -76,7 +76,7 @@ function wpbruecke_ff_ops() {
 		),
 		'update-form-styling'                  => array(
 			'ability' => 'fluentform/update-form-styling',
-			'label'   => __( 'Update form styling (CSS at Editor+ only)', 'wpbruecke-connector' ),
+			'label'   => __( 'Update form styling, also of live forms: visitors see it at once (CSS at Editor+ only)', 'wpbruecke-connector' ),
 			'write'   => true,
 		),
 		'fluentform/list-email-notifications'  => array(
@@ -86,7 +86,7 @@ function wpbruecke_ff_ops() {
 		),
 		'fluentform/upsert-email-notification' => array(
 			'ability' => 'fluentform/upsert-email-notification',
-			'label'   => __( 'Create or update email notifications (saved recipients only)', 'wpbruecke-connector' ),
+			'label'   => __( 'Create or update email notifications, also of live forms (saved recipients only)', 'wpbruecke-connector' ),
 			'write'   => true,
 		),
 		'embed'                                => array(
@@ -608,7 +608,7 @@ function wpbruecke_ff_handle_embed( array $body ) {
 		$updated = wp_update_post(
 			array(
 				'ID'           => $post_id,
-				'post_content' => $content,
+				'post_content' => wp_slash( $content ),
 			),
 			true
 		);
@@ -768,6 +768,21 @@ function wpbruecke_rest_ff_op( WP_REST_Request $request, $op_name ) {
 			// phpcs:enable
 			$response = rest_ensure_response( $data );
 		}
+	}
+
+	// A change of an existing form: say whether visitors see that form.
+	if ( $ops[ $op_name ]['write'] && ! empty( $input['form_id'] ) ) {
+		global $wpdb;
+		$data   = (array) $response->get_data();
+		$status = $wpdb->get_var( $wpdb->prepare( "SELECT status FROM {$wpdb->prefix}fluentform_forms WHERE id = %d", (int) $input['form_id'] ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		$data['form_status'] = (string) $status;
+		if ( isset( $data['preview'] ) && is_array( $data['preview'] ) ) {
+			$data['preview']['form_status'] = (string) $status;
+		} elseif ( isset( $data['data']['preview'] ) && is_array( $data['data']['preview'] ) ) {
+			$data['data']['preview']['form_status'] = (string) $status;
+		}
+		$response = rest_ensure_response( $data );
 	}
 	return $response;
 }

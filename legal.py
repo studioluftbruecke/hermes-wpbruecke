@@ -226,6 +226,30 @@ def is_legal_skeleton(post: Any) -> bool:
     return False
 
 
+NO_ADVICE = ("WPBrücke gives no legal advice: it writes headings, never legal text, and an empty warning list does not "
+             "mean the site is legally complete. Have a lawyer or a legal text generator provide the texts.")
+NOT_HELD = ("This page says 'Needs your legal text', and nothing on this site stops it from being published or indexed: "
+            "WordPress did not keep WPBrücke's marker, because the WPBrücke connector 0.7.0 or newer is not active. "
+            "Put your legal text in before you publish it.")
+
+
+def embed_note(content: str, consent: Optional[dict], *, site_host: str = "") -> Optional[str]:
+    """What to tell the person about third-party content a draft loads. ``consent`` is the site's consent state, or
+    None when the site has no connector to read it from."""
+    hosts = sorted({e["host"] for e in detect_embeds(content, site_host=site_host)})
+    if not hosts:
+        return None
+    note = f"This draft loads content from {', '.join(hosts)}. "
+    if consent is None:
+        return note + ("WPBrücke cannot see here whether visitors are asked first. Check it, or use a link or a picture "
+                       "instead.")
+    state = _normalize_consent(consent)
+    if state["banner_active"] and state["blocker_active"]:
+        return note + f"{state['plugin'] or 'The consent plugin'} is on: check that it blocks this content until the visitor agrees."
+    return note + ("No consent banner with a content blocker is on, so visitors reach these hosts without being asked. "
+                   "Switch one on, or use a link or a picture instead. The draft is saved, nothing was blocked.")
+
+
 def refuse_skeleton_publish(post: Any) -> Optional[dict]:
     """Return a refusal dict if publishing ``post`` must be blocked because it is a legal skeleton."""
     if not is_legal_skeleton(post):

@@ -32,12 +32,13 @@ The connector in PHP is the sole authority for `words`, `needs`, `base` (live ba
 
 ## GeneratePress & GenerateBlocks kinds (when GP/GB installed)
 
-`gp_setting`, `gp_colors`, `gp_typography`, `gp_module_setting`, `gp_module`, `gp_font` (local files uploaded to `POST wpbruecke/v1/changeset/files`), `gp_element` (`block`/`layout`/`hook`; `<?php` refused), `gb_setting`, `gb_style`, `gb_tokens`, `gb_condition`, `gb_overlay`. See `references/pack-generatepress.md` for details.
+`gp_setting`, `gp_colors`, `gp_typography`, `gp_module_setting`, `gp_module`, `gp_font` (not usable yet: no tool uploads font files), `gp_element` (`block`/`layout`/`hook`; `<?php` refused), `gb_setting`, `gb_style`, `gb_tokens`, `gb_condition`, `gb_overlay`. See `references/pack-generatepress.md` for details.
 
 ## Ordering, conflicts, Apply & Undo
 
 - **Dependencies:** Use `depends_on: [op_id, ...]` when one line depends on another (e.g., `gp_typography` referencing a staged `gp_font`, or `gp_element` after `gp_module`). Per-line Apply enforces both kind-level ordering and explicit `depends_on`.
 - **Conflict detection:** Every staged op records the live `base` hash at stage time. If someone edits the live setting in wp-admin before Apply, the connector marks the line `conflict` and refuses to overwrite.
+- **Cleaned markup:** When a staged line comes back with `filtered: true`, WordPress took something out of its markup. `removed` lists the tags and attributes, such as `<svg>`. Tell the person; an administrator can put that markup in by hand.
 - **Preview isolation:** Call `wp_proof action=changeset_preview site=<id>` (or `wp_changeset action=preview`) to prove staged settings at three widths. Preview runs with its own HMAC domain, inline CSS print methods, write guards, `noindex`, and no-cache headers so parallel live requests remain byte-for-byte unchanged.
-- **Apply, Undo, Discard:** Executed only by an administrator clicking on **WPBrücke Review** (with nonce and per-line capability check). Every Apply records a snapshot with `before` values and `after_hash`. **Undo** restores applied lines whose live value still matches `after_hash` and skips any line modified by hand after Apply.
+- **Apply, Undo, Discard:** Executed only by an administrator clicking on **WPBrücke Review** (with nonce and per-line capability check). Every Apply records a snapshot with `before` values and `after_hash`. **Undo** restores applied lines whose live value still matches `after_hash` and skips any line modified by hand after Apply. From connector 0.7.1 a line that was not restored keeps its old value, and the next Undo tries it again; a stage request that arrives while an Apply runs may answer 409 `wpbruecke_busy`: stage again after a few seconds.
 - **Reader role:** `GET wpbruecke/v1/changeset` returns staged lines without secrets; all `POST`/`DELETE` routes refuse the reader role.

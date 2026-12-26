@@ -46,6 +46,7 @@ function wpbruecke_uninstall_site() {
 	delete_option( 'wpbruecke_staged_brand' );
 	delete_option( 'wpbruecke_changeset' );
 	delete_option( 'wpbruecke_changeset_log' );
+	delete_option( 'wpbruecke_changeset_lock' );
 	delete_option( 'wpbruecke_connector_version' );
 	delete_option( 'wpbruecke_shop_roles' );
 	delete_option( 'wpbruecke_fluentbooking' );

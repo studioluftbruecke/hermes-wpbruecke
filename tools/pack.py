@@ -20,8 +20,10 @@ from .. import abilities
 from .. import activity
 from .. import packs as packs_mod
 from ..client import WPError
+from ..desk import Desk
 from ..runtime import NotFound, Runtime
 from ..store import StoreError, check_id
+from . import draft as draft_mod
 
 ACTIONS = ("list", "describe", "run")
 READ_ACTIONS = ("list", "describe")
@@ -499,6 +501,11 @@ def execute(rt: Runtime, site: dict, spec: Any, op_name: str, op: packs_mod.OpSp
         if truncated:
             out["truncated"] = True
         out["note"] = DATA_NOTE
+        if data.get("dry_run") is not True:
+            desk = Desk(rt.store)
+            for key in ("post_id", "embed_post_id", "preferences_post_id"):  # the op wrote into this draft
+                if data.get(key):
+                    draft_mod.mark_changed(desk, desk.find(site["id"], data[key]))
     return out
 
 

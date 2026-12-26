@@ -189,7 +189,7 @@ def wc_shipping_zone(
     name: str,
     locations: Optional[list[dict]] = None,
     methods: Optional[list[dict]] = None,
-    order: int = 0,
+    order: Optional[int] = None,
 ) -> dict:
     """Build one ``wc_shipping_zone`` change-set op (updated in place by id; Undo preserves instance_ids)."""
     raw_key = str(zone_key or "").strip()
@@ -220,7 +220,7 @@ def wc_shipping_zone(
         clean_locs.append({"code": lcode if ltype == "postcode" else lcode.upper(), "type": ltype})
 
     clean_methods = []
-    for idx, m in enumerate(methods or [], start=1):
+    for m in methods or []:
         if not isinstance(m, dict):
             raise ValueError("each shipping method must be a dict")
         mid = str(m.get("method_id") or "").strip().lower()
@@ -252,10 +252,12 @@ def wc_shipping_zone(
                 clean_s[sk] = str(sv).strip()
         entry: dict[str, Any] = {
             "method_id": mid,
-            "order": int(m.get("order", idx)),
-            "enabled": bool(m.get("enabled", True)),
             "settings": clean_s,
         }
+        if m.get("order") is not None:
+            entry["order"] = int(m["order"])
+        if m.get("enabled") is not None:
+            entry["enabled"] = bool(m["enabled"])
         if m.get("instance_id"):
             entry["instance_id"] = int(m["instance_id"])
         clean_methods.append(entry)
@@ -265,8 +267,8 @@ def wc_shipping_zone(
         "key": key,
         "value": {
             "name": clean_name,
-            "order": max(0, int(order)),
-            "locations": clean_locs,
+            **({} if order is None else {"order": max(0, int(order))}),
+            **({"locations": clean_locs} if clean_locs else {}),
             "methods": clean_methods,
         },
     }

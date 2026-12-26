@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       WPBrücke Connector
- * Description:       Companion for the WPBrücke Hermes plugin: a reader role (reads drafts, every write refused over REST and XML-RPC), a drafter role (Contributor plus uploads), two WooCommerce shop roles (draft products only, or also publish products), a FluentCRM screen where an administrator decides what Hermes can do in FluentCRM, signed preview links for drafts, SEO title and description fields, update counts, the page builder of each post, and a review screen where your own login publishes or applies staged changes. It never publishes on its own.
- * Version:           0.7.0
+ * Description:       Companion for the WPBrücke Hermes plugin: a reader role (reads drafts, every write refused over REST and XML-RPC), a drafter role (Contributor plus uploads), two WooCommerce shop roles (draft products only, or also publish products), a FluentCRM screen where an administrator decides what Hermes can do in FluentCRM, signed preview links for drafts, SEO title and description fields, update counts, the page builder of each post, and a review screen where your own login publishes or applies staged changes. Nothing goes live unless you click, or gave the assistant's user that right.
+ * Version:           0.7.1
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Author:            Studio Luftbrücke
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WPBRUECKE_CONNECTOR_VERSION', '0.7.0' );
+define( 'WPBRUECKE_CONNECTOR_VERSION', '0.7.1' );
 define( 'WPBRUECKE_CONNECTOR_FILE', __FILE__ );
 
 /**
@@ -35,6 +35,7 @@ function wpbruecke_connector_modules() {
 		'preview.php',
 		'seo.php',
 		'updates.php',
+		'markup.php',
 		'review.php',
 		'changeset.php',
 		'kinds-core.php',

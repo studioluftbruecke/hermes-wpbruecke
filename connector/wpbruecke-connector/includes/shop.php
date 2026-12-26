@@ -1394,12 +1394,12 @@ function wpbruecke_rest_shop_terms( $request ) {
 				if ( '' === $t_name ) {
 					continue;
 				}
-				$ex = term_exists( $t_name, $tax_name );
+				$ex = term_exists( wp_slash( $t_name ), $tax_name );
 				if ( $ex ) {
 					$tid  = is_array( $ex ) ? (int) $ex['term_id'] : (int) $ex;
 					$tobj = get_term( $tid, $tax_name );
 				} else {
-					$ins = wp_insert_term( $t_name, $tax_name );
+					$ins = wp_insert_term( wp_slash( $t_name ), $tax_name );
 					if ( is_wp_error( $ins ) ) {
 						return wpbruecke_shop_error( $ins->get_error_code(), $ins->get_error_message(), 400 );
 					}
@@ -1458,7 +1458,7 @@ function wpbruecke_rest_shop_terms( $request ) {
 		if ( null !== $parent ) {
 			$args['parent'] = $parent;
 		}
-		$res = wp_update_term( $term_id, $taxonomy, $args );
+		$res = wp_update_term( $term_id, $taxonomy, wp_slash( $args ) );
 		if ( is_wp_error( $res ) ) {
 			return wpbruecke_shop_error( $res->get_error_code(), $res->get_error_message(), 400 );
 		}
@@ -1477,7 +1477,7 @@ function wpbruecke_rest_shop_terms( $request ) {
 		if ( null !== $parent ) {
 			$args['parent'] = $parent;
 		}
-		$res = wp_insert_term( $name, $taxonomy, $args );
+		$res = wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
 		if ( is_wp_error( $res ) ) {
 			if ( 'term_exists' === $res->get_error_code() ) {
 				$tid = (int) $res->get_error_data();

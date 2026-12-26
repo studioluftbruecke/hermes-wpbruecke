@@ -2,7 +2,7 @@
 
 Every handler returns ``(status, body)``. Config and key problems answer 200 ``{ok: false, error,
 message, setting}``; refused clicks 403 or 409. The Desktop half reads the same shapes.
-The routes are the person's click lane: they mark items reviewed and ask for changes, publish,
+The routes are the person's click lane: they mark items reviewed, ask for changes, discard, publish,
 schedule and apply at the Publish level (the same level check as the tools), connect a settings
 group (``/groups``, ``/sites/check``, Confirm), revoke a site's password and remove a site. No route writes Hermes'
 settings: the page empties a group through Desktop's own settings call (contract § 11). Every click that
@@ -24,7 +24,7 @@ from . import groups as groups_mod
 from . import health as health_mod
 from . import migration as migration_mod
 from .client import WPError
-from .desk import OPEN, Desk, DeskError
+from .desk import OPEN, Desk, DeskError, version
 from .runtime import NotFound, Runtime
 from .sites import DuplicateHost, SiteError, host_of, normalise_url
 from .store import Busy, StoreError, now_iso
@@ -32,6 +32,7 @@ from .store import Busy, StoreError, now_iso
 SETTINGS_URL = "/settings?tab=plugins&agent=wpbruecke"
 JOB_STALE_S = 600
 SLOW_MS = 1500
+CLOSED_SHOWN = 20
 
 
 def _err(status: int, code: str, message: str, setting: str = "") -> "tuple[int, dict]":
@@ -233,22 +234,28 @@ def _chips(proof: Optional[dict]) -> list:
     return [{"verdict": c.get("verdict"), "text": c.get("detail") or c.get("check")} for c in (proof.get("checks") or [])][:6]
 
 
-def desk_list(rt: Runtime, site: str = "", kind: str = "") -> "tuple[int, dict]":
+def desk_list(rt: Runtime, site: str = "", kind: str = "", older: bool = False, post: str = "") -> "tuple[int, dict]":
+    """The open items, then the CLOSED_SHOWN closed last (every closed one with ``older``); ``older`` in the
+    answer counts the ones left out. ``post`` (a WordPress id) asks for the items of one post, with a picture."""
     desk = Desk(rt.store)
     kinds = {"drafts": ("new_post", "new_page"), "staged": ("staged_edit",), "seo": ("seo_fix",), "build": ("build_page",)}
     items = [i for i in desk.list(site=site, open_only=False) if i.get("state") != "discarded"]
     if kind:
         items = [i for i in items if i.get("kind") in kinds.get(kind, (kind,))]
+    if post:
+        items = [i for i in items if str(i.get("wp_id")) == post]
+    closed = sorted((i for i in items if i.get("state") not in OPEN), key=lambda i: i.get("updated_at") or "", reverse=True)
+    shown = closed if older or post else closed[:CLOSED_SHOWN]
+    items = [i for i in items if i.get("state") in OPEN] + shown
     out = []
     can = _can_publish_by_site(rt, {i.get("site") for i in items})
     for i in items:
         proof = _proof(rt, i.get("proof_id"))
-        shot = next((s for s in (proof or {}).get("shots") or [] if s.get("width") == max(
-            [s2.get("width", 0) for s2 in (proof or {}).get("shots") or []] or [0])), None)
-        out.append({**i, "thumb": _data_url(rt, i["proof_id"], shot.get("file")) if proof and shot else None,
+        shot = max((proof or {}).get("shots") or [], key=lambda s: s.get("width") or 0, default=None) if post else None
+        out.append({**i, "thumb": _data_url(rt, i["proof_id"], shot.get("file")) if shot else None,
                     "proof_verdict": (proof or {}).get("verdict") or "not_proven", "chips": _chips(proof),
                     "can_publish": bool(can.get(i.get("site")))})
-    return 200, {"ok": True, "items": out, "counts": desk.counts(site)}
+    return 200, {"ok": True, "items": out, "older": len(closed) - len(shown), "counts": desk.counts(site)}
 
 
 def _can_publish_by_site(rt: Runtime, site_ids: set) -> dict:
@@ -261,6 +268,10 @@ def _can_publish_by_site(rt: Runtime, site_ids: set) -> dict:
     return out
 
 
+ELSEWHERE = ("This copy was not staged from this Hermes profile. Apply it on the review screen in WordPress: that one names its "
+             "live page and shows whether the page changed since.")
+
+
 def _publishing(rt: Runtime, item: dict) -> dict:
     """How the desk's Publish, Schedule and Apply buttons act for this item: directly at the Publish level
     (``can_publish``), else as the v0.1 link into WordPress."""
@@ -271,6 +282,8 @@ def _publishing(rt: Runtime, item: dict) -> dict:
     st = rt.standing(site)
     base = {"level": st.level, "effective": st.effective, "level_words": st.words(), "stop_reason": st.stop_reason,
             "can_publish": st.level == "publish"}
+    if base["can_publish"] and item.get("source_by"):
+        return {**base, "can_publish": False, "can_link": True, "why": ELSEWHERE}
     if base["can_publish"]:
         return {**base, "can_link": True, "why": "This site's Hermes user can publish: the buttons act directly."}
     facts = rt.site_facts(site)
@@ -302,13 +315,54 @@ def desk_item(rt: Runtime, item_id: str) -> "tuple[int, dict]":
         shots[str(s.get("width"))] = {"after": _data_url(rt, item["proof_id"], s.get("file"), 720),
                                       "before": _data_url(rt, item["proof_id"], s.get("before_file"), 720)}
     publishing = _publishing(rt, item)
-    return 200, {"ok": True, "item": {**item, "can_publish": publishing["can_publish"]}, "proof": proof,
+    return 200, {"ok": True, "item": {**item, "can_publish": publishing["can_publish"]}, "version": version(item),
+                 "proof": proof,
                  "seo": _seo(rt, item.get("seo_id")), "shots": shots, "publishing": publishing}
 
 
-def _desk_review(rt: Runtime, item_id: str) -> "tuple[int, dict]":
+def _held(rt: Runtime, site_id: str) -> Any:
+    """What keeps WPBrücke from reading the site's drafts now (stopped, not confirmed, lowered, revoked), or None."""
+    from . import enforce
+    ref = enforce.refusal_for(rt.standing(rt.site(site_id), refresh=True), "keyed_read")
+    return ref if ref and ref.code.startswith(("level_", "no_key")) and ref.code != "level_unknown" else None
+
+
+def _unseen(rt: Runtime, item: dict, body: Optional[dict]) -> "Optional[tuple[int, dict]]":
+    """Why a click does not count, or None: it counts only for the version the page showed (``body.version``),
+    and only when WordPress says now that the draft still is that one."""
+    def refuse(status: int, error: str, message: str) -> "tuple[int, dict]":
+        return status, {"ok": False, "error": error, "message": message, "sent": False}
+
+    shown = str((body or {}).get("version") or "")
+    if not shown:
+        return refuse(409, "page_outdated", "This page is older than WPBrücke on the server and does not say which "
+                      "version of the draft you read. Nothing was sent. Update WPBrücke on this computer, then Rescan.")
+    if item.get("state") in OPEN:
+        try:
+            item = Desk(rt.store).read_back(rt.client(rt.site(item["site"])), item)
+        except NotFound as e:
+            return refuse(404, "not_found", str(e))
+        except (WPError, StoreError) as e:
+            denied = getattr(e, "status", None) in (401, 403)
+            held = _held(rt, item["site"]) if denied or getattr(e, "status", None) == 404 else None
+            if held:
+                return refuse(403, held.code, held.message)
+            return refuse(502, "unread", f"WordPress could not be read just now ({e}). Nothing was sent. Try again" +
+                          ("; if it stays like this, check the site's access under Connections." if denied else "."))
+    if item.get("state") not in OPEN:
+        return refuse(409, "closed", "This draft is no longer in WordPress. Nothing was sent."
+                      if item.get("live_status") == "gone" else f"This item is already {item.get('state')}. Nothing was sent.")
+    if shown != version(item):
+        return refuse(409, "changed", "The draft changed after this page read it. Nothing was sent. Look at the new "
+                      "version, then click again.")
+    return None
+
+
+def _desk_review(rt: Runtime, item_id: str, body: Optional[dict] = None) -> "tuple[int, dict]":
+    desk = Desk(rt.store)
     try:
-        return 200, {"ok": True, "item": Desk(rt.store).move(item_id, "review", "person")}
+        return _unseen(rt, desk.require(item_id), body) or \
+            (200, {"ok": True, "item": desk.move(item_id, "review", "person")})
     except DeskError as e:
         return _err(409, "refused", str(e))
 
@@ -322,6 +376,13 @@ def _desk_changes(rt: Runtime, item_id: str, body: dict) -> "tuple[int, dict]":
     text = (f"Please revise @wp:{item['site']}/{item['wp_id']} (desk item {item['id']}, \"{item['title']}\"): "
             f"{note or 'see my note on the desk'}. Update the same draft with wp_draft and run wp_proof again.")
     return 200, {"ok": True, "item": item, "draft_text": text}
+
+
+def _desk_discard(rt: Runtime, item_id: str) -> "tuple[int, dict]":
+    try:
+        return 200, {"ok": True, "item": Desk(rt.store).move(item_id, "discard", "person")}
+    except DeskError as e:
+        return _err(409, "refused", str(e))
 
 
 def review_link(rt: Runtime, item_id: str, action: str) -> "tuple[int, dict]":
@@ -348,7 +409,8 @@ PUBLISH_STATUS = {"bad_args": 400, "not_found": 404, "no_key": 409}
 
 def desk_act(rt: Runtime, item_id: str, action: str, body: Optional[dict] = None) -> "tuple[int, dict]":
     """The person's Publish, Schedule or Apply click (contract § 8): the same plan and level check as
-    wp_draft. Below the Publish level 403 ``level_*`` with the v0.1 link into WordPress."""
+    wp_draft. Below the Publish level 403 ``level_*`` with the v0.1 link into WordPress. ``body.version`` is
+    the version the page showed (GET /desk/{id}): the click counts for that text only."""
     from .tools import draft as draft_mod
     if action not in ("publish", "schedule", "apply"):
         return _err(400, "bad_args", "action is publish, schedule or apply")
@@ -366,8 +428,17 @@ def desk_act(rt: Runtime, item_id: str, action: str, body: Optional[dict] = None
     def logged(out: dict, result: str) -> dict:
         draft_mod.log_write(rt, "page", args, out, trace, result, created_by="person")
         return out
+
     try:
         p = draft_mod.plan(rt, args)
+        unseen = _unseen(rt, item, body)
+        if unseen:
+            return unseen[0], logged(unseen[1], "refused")
+        if action == "apply" and Desk(rt.store).require(item_id).get("source_by"):
+            link = review_link(rt, item_id, action)[1]
+            return 409, logged({"ok": False, "error": "on_review", "message": ELSEWHERE + " Nothing was sent.", "sent": False,
+                                "review_link": link.get("url")}, "refused")
+        p = draft_mod.plan(rt, args)  # that read may have found the draft as a page instead of a post, or back
         result = draft_mod.execute(rt, p, created_by="person", trace=trace)
     except draft_mod.Refused as r:
         out = logged(r.to_dict(), "refused")
@@ -406,8 +477,18 @@ def _site_revoke(rt: Runtime, site_id: str) -> "tuple[int, dict]":
         if not uuid:
             return 200, {"ok": False, "revoked": False, "http": None,
                          "message": "WordPress did not say which application password this is; revoke it in wp-admin."}
-        resp = client.raw("DELETE", f"/wp-json/wp/v2/users/me/application-passwords/{uuid}")
+        resp = client.request("DELETE", f"/wp-json/wp/v2/users/me/application-passwords/{uuid}")
     except WPError as e:
+        login = site.get("login") or ""
+        proven = getattr(record, "username", "") or login  # the user this password was proven with
+        named = e.code in connect_mod.WRONG_CREDENTIAL_CODES and proven == login
+        if e.status == 401 and (named or client.authenticated and connect_mod.app_passwords_on(client)
+                                and connect_mod.xmlrpc_profile(client, proven, rt.group_password(n) or "") == "refused"):
+            # WordPress refuses this very login. Its REST answer is often a plain rest_not_logged_in, which also comes
+            # from a server that drops the header, so XML-RPC settles it: there the login is in the text.
+            enforce.forget(rt, site_id)
+            return 200, {"ok": True, "revoked": True, "http": 401,
+                         "message": f"WordPress no longer accepts the application password of Site {n}. Empty Site {n} next."}
         return 200, {"ok": False, "revoked": False, "http": e.status or None, "message": e.message}
     enforce.forget(rt, site_id)
     body = None
@@ -727,9 +808,9 @@ def public_site_create(rt: Runtime, body: dict) -> "tuple[int, dict]":
     return _logged(rt, site, "add_public_site", reply, summary=f"added the public site {site}")
 
 
-def desk_review(rt: Runtime, item_id: str) -> "tuple[int, dict]":
+def desk_review(rt: Runtime, item_id: str, body: Optional[dict] = None) -> "tuple[int, dict]":
     fields = _item_fields(rt, item_id)
-    reply = _desk_review(rt, item_id)
+    reply = _desk_review(rt, item_id, body)
     if not fields:
         return reply
     site = fields.pop("site")
@@ -743,6 +824,15 @@ def desk_changes(rt: Runtime, item_id: str, body: dict) -> "tuple[int, dict]":
         return reply
     site = fields.pop("site")
     return _logged(rt, site, "ask_changes", reply, summary=f"asked for changes on desk item {item_id}", **fields)
+
+
+def desk_discard(rt: Runtime, item_id: str) -> "tuple[int, dict]":
+    fields = _item_fields(rt, item_id)
+    if not fields:
+        return _err(404, "not_found", f"no desk item {item_id}")
+    site = fields.pop("site")
+    return _logged(rt, site, "discard_item", _desk_discard(rt, item_id),
+                   summary=f"took desk item {item_id} off the desk; nothing changed on WordPress", **fields)
 
 
 def site_activity(rt: Runtime, site_id: str, limit: int = 50) -> "tuple[int, dict]":

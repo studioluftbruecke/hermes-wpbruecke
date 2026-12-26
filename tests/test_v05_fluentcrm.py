@@ -550,7 +550,7 @@ def test_check_markup_finds_what_the_editor_would_not_keep():
 
 # --- the connector's includes/fluentcrm.php (PHP smoke over stub WordPress and FluentCRM) ------------------------
 
-SMOKE = ROOT.parents[1] / "experiments" / "wpbruecke" / "connector" / "php_smoke_fluentcrm.php"
+SMOKE = ROOT / "tests" / "php" / "test-fluentcrm.php"
 CONNECTOR = ROOT / "connector" / "wpbruecke-connector"
 
 
@@ -561,8 +561,7 @@ def smoke_lines() -> list:
     return out.stdout.splitlines()
 
 
-@pytest.mark.skipif(php_command() is None or not SMOKE.exists(),
-                    reason="needs PHP 8 (WPB_PHP or php on PATH) and the development repository's smoke script")
+@pytest.mark.skipif(php_command() is None, reason="needs PHP 8 (WPB_PHP or php on PATH)")
 def test_previews_and_test_mails_never_fill_smartcodes_from_a_customer_in_the_php_smoke():
     lines = smoke_lines()
     for must in ("own contact deleted: the preview recreates it (user_id linked, transactional)",
@@ -575,8 +574,7 @@ def test_previews_and_test_mails_never_fill_smartcodes_from_a_customer_in_the_ph
         assert f"ok   {must}" in lines, must
 
 
-@pytest.mark.skipif(php_command() is None or not SMOKE.exists(),
-                    reason="needs PHP 8 (WPB_PHP or php on PATH) and the development repository's smoke script")
+@pytest.mark.skipif(php_command() is None, reason="needs PHP 8 (WPB_PHP or php on PATH)")
 def test_the_campaign_route_takes_only_what_the_pack_sends_in_the_php_smoke():
     assert "ok   campaign route drops the sender, reply-to, footer and if_exists the pack never sends" in smoke_lines()
 

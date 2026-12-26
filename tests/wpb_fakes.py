@@ -14,18 +14,25 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PKG = "wpbruecke_under_test"
 
 
-def php_command() -> list | None:
-    """A PHP 8 command: WPB_PHP, php on PATH, or the official alpine image's binary the lint script uses."""
+def php_commands() -> list:
+    """Every PHP command here: WPB_PHP or php on PATH, then the unpacked official alpine images (8.3, 7.4)."""
+    found = []
     if os.environ.get("WPB_PHP"):
-        return [os.environ["WPB_PHP"]]
-    if shutil.which("php"):
-        return ["php"]
-    base = pathlib.Path(os.environ.get("TMPDIR") or "/tmp") / "fakedocker" / "bases" / "php_8.3-cli-alpine"
-    loader = sorted((base / "lib").glob("ld-musl-*.so.1")) if base.is_dir() else []
-    if loader and (base / "usr" / "local" / "bin" / "php").exists():
-        return [str(loader[0]), "--library-path", f"{base}/lib:{base}/usr/lib:{base}/usr/local/lib",
-                str(base / "usr" / "local" / "bin" / "php")]
-    return None
+        found.append([os.environ["WPB_PHP"]])
+    elif shutil.which("php"):
+        found.append(["php"])
+    for version in ("8.3", "7.4"):
+        base = pathlib.Path(os.environ.get("TMPDIR") or "/tmp") / "fakedocker" / "bases" / f"php_{version}-cli-alpine"
+        loader = sorted((base / "lib").glob("ld-musl-*.so.1")) if base.is_dir() else []
+        if loader and (base / "usr" / "local" / "bin" / "php").exists():
+            found.append([str(loader[0]), "--library-path", f"{base}/lib:{base}/usr/lib:{base}/usr/local/lib",
+                          str(base / "usr" / "local" / "bin" / "php")])
+    return found
+
+
+def php_command() -> list | None:
+    """The first of ``php_commands()``: a PHP 8 for the tests that run one script."""
+    return (php_commands() or [None])[0]
 
 
 def load_plugin():
@@ -119,6 +126,11 @@ class FakeWP:
 
     def post_route(self, method, ptype, pid, body):
         data = json.loads(body.decode()) if body else {}
+        if isinstance(data.get("meta"), dict) and "wpbruecke/v1" not in self.namespaces:
+            # WordPress drops post meta nobody registered, without an error; the connector registers WPBrücke's.
+            data["meta"] = {k: v for k, v in data["meta"].items() if not k.startswith("_wpbruecke_")}
+        if data.get("slug"):  # WordPress spells an address its own way
+            data["slug"] = re.sub(r"[^a-z0-9]+", "-", data["slug"].lower()).strip("-")
         if pid is None:
             if data.get("status") in ("publish", "future", "private") and not self.caps.get("publish_posts"):
                 return self.j(403, {"code": "rest_cannot_publish", "message": "Sorry, you are not allowed to publish."})
@@ -144,6 +156,8 @@ class FakeWP:
             return self.j(403, {"code": "rest_cannot_publish", "message": "Sorry, you are not allowed to publish."})
         if data.get("status") == "future" and data.get("date"):
             post["date"] = data["date"]
+        if data.get("slug") and any(p["slug"] == data["slug"] for p in self.posts.values() if p is not post):
+            data["slug"] += "-2"
         for k, v in data.items():
             post[k] = {"raw": v, "rendered": v} if k in ("title", "content", "excerpt") else v
         post["modified_gmt"] = "2026-11-09T11:00:00"

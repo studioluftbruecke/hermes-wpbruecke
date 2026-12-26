@@ -273,12 +273,11 @@ def test_fingerprints_keep_d42():
 
 # --- the connector's shop.php: roles, guard, route (PHP smoke over stub WordPress) --------------------
 
-SMOKE = ROOT.parents[1] / "experiments" / "wpbruecke" / "connector" / "php_smoke_shop.php"
+SMOKE = ROOT / "tests" / "php" / "test-shop-products.php"
 CONNECTOR = ROOT / "connector" / "wpbruecke-connector"
 
 
-@pytest.mark.skipif(_php() is None or not SMOKE.exists(),
-                    reason="needs PHP 8 (WPB_PHP or php on PATH) and the development repository's smoke script")
+@pytest.mark.skipif(_php() is None, reason="needs PHP 8 (WPB_PHP or php on PATH)")
 def test_shop_php_roles_guard_and_route_in_the_php_smoke():
     out = subprocess.run([*_php(), "-n", "-d", "error_reporting=-1", str(SMOKE), str(CONNECTOR)],
                          capture_output=True, text=True, timeout=60)

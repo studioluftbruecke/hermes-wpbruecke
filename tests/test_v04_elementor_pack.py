@@ -118,6 +118,45 @@ def test_apply_routes_to_the_connector_and_reads_the_live_tree_back(tmp_path):
     assert not any(w.endswith(f"/pages/{page['id']}") for w in writes(fake))  # never a core write of the body
 
 
+def test_a_staged_address_reaches_the_live_elementor_page(tmp_path):
+    fake, rt = setup(tmp_path)
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    staged = stage(draft, page, slug="new-address")
+    assert any("address (slug)" in n for n in staged["notes"])
+    ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+    assert ap["confirmed"] and fake.posts[page["id"]]["slug"] == "new-address" and "slug" in ap["applied_fields"], ap
+
+
+def test_an_elementor_post_keeps_its_terms_and_takes_a_later_address(tmp_path):
+    """The connector's copy holds WordPress' default category, not the live post's terms."""
+    fake, rt = setup(tmp_path)
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    staged = stage(draft, page)
+    fake.posts[page["id"]].update(categories=[1, 3], tags=[7])
+    fake.posts[staged["wp_id"]].update(categories=[9], tags=[])
+    desk = mod("desk").Desk(rt.store)
+    desk.update(staged["desk_item"], live_state=mod("tools.draft")._live_state(fake.posts[page["id"]]))
+    assert draft({"site": "s", "action": "update", "type": "page", "id": staged["wp_id"], "slug": "later"})["ok"]
+    assert fake.posts[staged["wp_id"]]["slug"] != "later"
+    ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+    now = fake.posts[page["id"]]
+    assert ap["confirmed"] and (now["categories"], now["tags"], now["slug"]) == ([1, 3], [7], "later"), ap
+
+
+def test_an_elementor_apply_wordpress_does_not_answer_afterwards_is_not_called_a_failure(tmp_path):
+    fake, rt = setup(tmp_path)
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    staged = stage(draft, page)
+    real = fake.post_route
+    fake.post_route = lambda m, t, i, b: fake.j(500, {"code": "x", "message": "db gone"}) \
+        if m == "GET" and fake.posts[staged["wp_id"]]["status"] == "trash" else real(m, t, i, b)
+    ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+    assert ap["ok"] and ap["confirmed"] is False and "is applied" in ap["notes"][0] and ap["desk_state"] == "applied"
+
+
 def test_apply_with_another_posts_id_than_its_desk_item_is_still_refused(tmp_path):
     fake, rt = setup(tmp_path)
     draft, _ = handlers(rt)

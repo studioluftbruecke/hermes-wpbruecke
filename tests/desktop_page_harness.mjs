@@ -21,7 +21,10 @@
 // main-*.css, the app's theme variables and codicons. Layout, Radix behaviour and the real
 // components are not reproduced; the Mac check proves those.
 //
-// Environment: PLAYWRIGHT_FROM (a folder whose node_modules holds playwright; else node's own
+// The desk-* cases read and write a real review desk: tests/desk_fakes.py serves api.py's answers over
+// HTTP (WPB_DESK_URL), step() plays Hermes writing meanwhile, and poll() is the page's own 30 s refetch.
+//
+// Environment: WPB_DESK_URL (the desk cases' server), PLAYWRIGHT_FROM (a folder whose node_modules holds playwright; else node's own
 // lookup), WPB_CHROMIUM (the Chromium binary; else Playwright's own), WPB_DESKTOP_CSS (optional).
 
 const IN_BROWSER = typeof document !== 'undefined' && typeof document.createElement === 'function'
@@ -127,6 +130,7 @@ export function useEffect(fn, deps) {
 }
 
 const hosts = new Map()
+let focused = null
 let seenHosts = new Set()
 
 function expand(node, path, parent) {
@@ -168,6 +172,7 @@ function expand(node, path, parent) {
   let host = hosts.get(hid)
   if (!host || host.type !== node.type) {
     host = { type: node.type, hid }
+    host.focus = () => (focused = host)
     hosts.set(hid, host)
   }
   seenHosts.add(hid)
@@ -203,6 +208,14 @@ function schedule() {
     renderQueued = false
     render()
   })
+}
+
+/** The page is taken down (its state is lost) and opened again; the plugin module lives on. */
+export function remount(element) {
+  rootElement = null
+  instances.clear()
+  for (const e of entries.values()) e.fetched = false
+  mount(element)
 }
 
 export function mount(element) {
@@ -264,6 +277,7 @@ export const useValue = a => (a && typeof a.get === 'function' ? a.get() : a)
 // ── react query ──────────────────────────────────────────────────────────────────────────────
 const entries = new Map()
 let inflight = 0
+let restPending = 0
 
 function entryFor(queryKey) {
   const k = JSON.stringify(queryKey)
@@ -278,6 +292,8 @@ function entryFor(queryKey) {
 function fetchEntry(e, opts) {
   if (e.fetching) return e.fetching
   const o = opts || e.opts
+  // As in React Query: an entry that never had data forgets its error while it is read again.
+  if (e.state.data === undefined) e.state = { data: undefined, error: null }
   inflight += 1
   schedule()
   e.fetching = (async () => {
@@ -309,6 +325,9 @@ function fetchEntry(e, opts) {
 export function useQuery(opts) {
   const e = entryFor(opts.queryKey)
   e.opts = opts
+  // As in React Query: an entry in error is read again when a view that uses it comes back.
+  if (e.state.error && e.seenAt < renders - 1) e.fetched = false
+  e.seenAt = renders
   const enabled = opts.enabled !== false
   if (enabled && !e.fetched && !e.fetching) void fetchEntry(e, opts)
   const { data, error } = e.state
@@ -351,10 +370,18 @@ export const useQueryClient = () => client
 
 /** Wait until no render is queued and no fetch is in flight. */
 export async function settle() {
-  for (let quiet = 0, n = 0; quiet < 3 && n < 500; n += 1) {
+  for (let quiet = 0, n = 0; quiet < 3 && n < 5000; n += 1) {
     await new Promise(r => setTimeout(r, 0))
-    quiet = renderQueued || inflight ? 0 : quiet + 1
+    quiet = renderQueued || inflight || restPending ? 0 : quiet + 1
   }
+}
+
+/** The refetch interval passes: every query on the screen that polls is read again. */
+export async function poll() {
+  for (const e of entries.values()) {
+    if (e.seenAt === renders && e.opts.enabled !== false && typeof e.opts.refetchInterval === 'number') void fetchEntry(e)
+  }
+  await settle()
 }
 
 // ── @hermes/plugin-sdk (the names plugin.js imports) ─────────────────────────────────────────
@@ -414,6 +441,7 @@ export function click(node) {
 
 // ── fixtures (synthetic hosts under example.test) ────────────────────────────────────────────
 const NOW_S = Date.now() / 1000
+const CONNECTOR = '0.7.1' // the version plugin.js needs; test_v03_connector_package.py holds them equal
 
 function siteRow(id, extra) {
   const url = 'https://' + id + '.example.test'
@@ -430,7 +458,7 @@ function siteRow(id, extra) {
 const FLEET = [
   siteRow('shop', { group: 1, health: { verdict: 'broken', since: NOW_S - 5400 }, builders: ['elementor', 'blocks'],
     packs: { generatepress: { label: 'GeneratePress', detected: false, on: false, needs: null } } }),
-  siteRow('news', { group: 2, connector: '0.7.0', health: { verdict: 'updating', since: NOW_S - 120 }, builders: ['blocks'], packs: {} }),
+  siteRow('news', { group: 2, connector: CONNECTOR, health: { verdict: 'updating', since: NOW_S - 120 }, builders: ['blocks'], packs: {} }),
   siteRow('blog', { group: 3, connector: '0.1.0' })
 ]
 
@@ -460,7 +488,7 @@ function siteDetail(row, connector) {
 }
 
 const PACKAGE = { ok: true, path: '/hermes/plugin-data/agent-plugin-wpbruecke-0000/connector/wpbruecke-connector.zip',
-  filename: 'wpbruecke-connector-0.7.0.zip', version: '0.7.0', sha256: '0'.repeat(64), bytes: 21000, workspace: 'host' }
+  filename: `wpbruecke-connector-${CONNECTOR}.zip`, version: CONNECTOR, sha256: '0'.repeat(64), bytes: 21000, workspace: 'host' }
 
 // The site's write log as GET /sites/{id}/activity answers it: newest first.
 const ACTIVITY = {
@@ -478,11 +506,16 @@ const ACTIVITY = {
   ]
 }
 
+function buildRun(id, minute) {
+  return { id, site: 'shop', brief: { name: 'Run ' + id }, pages: [], updated_at: '2026-12-01T10:0' + minute + ':00Z',
+    steps: [{ key: 'brand', label: 'Brand', state: 'waiting', actors: ['you'], gate: { who: 'you', state: 'open' } }] }
+}
+
 // scenario -> { hash, rows, connector (the settings site's), pkg (POST answer or an Error) }
 const SCENARIOS = {
   'settings-missing': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null },
   'settings-older': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: '0.1.0' })], connector: '0.1.0' },
-  'settings-current': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: '0.7.0' })], connector: '0.7.0' },
+  'settings-current': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop', { connector: CONNECTOR })], connector: CONNECTOR },
   'settings-ssh': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null, pkg: { ...PACKAGE, workspace: 'ssh' } },
   'settings-fail': { hash: '/wpbruecke?view=settings&site=shop', rows: [siteRow('shop')], connector: null,
     pkg: new Error('500: {"ok": false, "error": "zip_failed", "message": "The connector zip could not be written: disk full"}') },
@@ -491,7 +524,30 @@ const SCENARIOS = {
   'activity-closed': { hash: '/wpbruecke', rows: [siteRow('shop')], connector: null },
   'activity-open': { hash: '/wpbruecke', rows: [siteRow('shop')], connector: null },
   'plugin-settings-empty': { hash: '/settings', rows: [], connector: null, settingsPage: true },
-  'plugin-settings-sites': { hash: '/settings', rows: [siteRow('shop', { connector: '0.7.0' })], connector: '0.7.0', settingsPage: true },
+  'plugin-settings-sites': { hash: '/settings', rows: [siteRow('shop', { connector: CONNECTOR })], connector: CONNECTOR, settingsPage: true },
+  'desk-states': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-home': { hash: '/wpbruecke', desk: true },
+  'desk-poll': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-changed': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-older': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-review': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-partial': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-notes': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-back': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-profile': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-unknown': { hash: '/wpbruecke?view=desk&item=item-20260101-000000-000000', desk: true },
+  'desk-outage': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-blip': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-elsewhere': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-past-date': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-discard': { hash: '/wpbruecke?view=desk', desk: true },
+  'draft-card': { hash: '/', desk: true, directive: { site: 's', id: '1000' } },
+  'remove-refused': { hash: '/wpbruecke?view=connect', rows: [siteRow('shop')], connector: null, revokes: [false] },
+  'remove-retry': { hash: '/wpbruecke?view=connect', rows: [siteRow('shop')], connector: null, revokes: [false, true], settingsFail: 1 },
+  'remove-by-hand': { hash: '/wpbruecke?view=connect', rows: [siteRow('shop')], connector: null, revokes: [false], settingsFail: 1 },
+  'build-switch': { hash: '/wpbruecke?view=build&site=shop', rows: [siteRow('shop'), siteRow('news', { group: 2 })], connector: null, pack: true,
+    bySite: { shop: [buildRun('a-1', 1), buildRun('a-2', 2)], news: [buildRun('b-0', 0), buildRun('b-1', 1)] } },
+  'build-poll': { hash: '/wpbruecke?view=build', rows: [siteRow('shop')], connector: null, pack: true, runs: [buildRun('run-a', 1)] },
   'plugin-settings-offline': { hash: '/settings', rows: [], connector: null, settingsPage: true, groupsError: new Error('503: offline') }
 }
 
@@ -499,8 +555,355 @@ export const CASES = [
   'settings-missing/with', 'settings-missing/without', 'settings-older/with', 'settings-older/without',
   'settings-current/with', 'settings-ssh/with', 'settings-fail/with', 'fleet/with', 'fleet/without', 'one-site/without',
   'activity-closed/with', 'activity-open/with',
-  'plugin-settings-empty/with', 'plugin-settings-sites/with', 'plugin-settings-offline/with'
+  'plugin-settings-empty/with', 'plugin-settings-sites/with', 'plugin-settings-offline/with',
+  'desk-states/with', 'desk-home/with', 'desk-poll/with', 'desk-changed/with', 'build-poll/with',
+  'desk-older/with', 'desk-discard/with', 'draft-card/with',
+  'remove-refused/with', 'remove-retry/with', 'remove-by-hand/with', 'build-switch/with',
+  'desk-review/with', 'desk-partial/with', 'desk-notes/with', 'desk-back/with', 'desk-profile/with', 'desk-unknown/with',
+  'desk-outage/with', 'desk-blip/with', 'desk-elsewhere/with', 'desk-past-date/with'
 ]
+
+// ── the desk cases: what the person sees and clicks on a real desk ───────────────────────────
+const one = name => byTest(name)[0]
+const shoot = (name, selector) => (IN_BROWSER ? window.wpbShoot(name, selector) : null)
+const detailId = () => (one('detail') && one('detail').props['data-item']) || ''
+const queueIds = () => all(n => n.props['data-item'] && String(n.props.className).includes('wpb-qitem')).map(n => n.props['data-item'])
+const openRow = async id => {
+  click(all(n => n.props['data-item'] === id && n.type === 'button')[0])
+  await settle()
+}
+
+const type = (node, value) => node.props.onChange({ target: { value } })
+const noteBox = () => all(n => n.type === 'textarea')[0]
+const inHand = () => ({ note: noteBox() ? noteBox().props.value : null, date: one('schedule-date') ? one('schedule-date').props.value : null })
+
+/** The person starts a note and a date on the open item, and Hermes rewrites the draft before the click on Publish. */
+async function refusedClick(check, step, item, meanwhile) {
+  const status = async () => (await step('post', { wp_id: item.wp_id })).status
+  const kept = () => JSON.stringify(inHand()) === JSON.stringify({ note: 'shorter, please', date: '2030-01-01T10:00' })
+  if (!noteBox()) click(one('ask-changes'))
+  await settle()
+  type(noteBox(), 'shorter, please')
+  await settle()
+  type(one('schedule-date'), '2030-01-01T10:00')
+  await settle()
+  await meanwhile()
+  check('note and date stay', kept() && detailId() === item.desk_item, inHand())
+  await step('update', { wp_id: item.wp_id, content: 'a text nobody read' })
+  click(one('publish'))
+  await settle()
+  const refused = () => text(one('act-refused')).includes('changed after this page read it') && Boolean(one('item-changed')) && one('publish').props.disabled === true
+  check('the refused click says so', refused(), text(one('pubbox')))
+  await meanwhile()
+  check('and still says so later', refused() && kept(), [inHand(), text(one('pubbox'))])
+  click(one('publish'))
+  await settle()
+  check('a second click publishes nothing', (await status()) === 'draft', await status())
+}
+
+const DESK_CASES = {
+  'desk-states': {
+    before: step => step('states'),
+    run: async ({ check, made }) => {
+      const open = [...made.open.map(s => made.items[s]), made.items.staged].sort()
+      const nodes = all(n => String(n.props.className).includes('wpb-q') && (n.props['data-item'] || text(n) === 'Done'))
+      const done = nodes.findIndex(n => !n.props['data-item'])
+      check('every open item stands above Done', JSON.stringify(nodes.slice(0, done).map(n => n.props['data-item']).sort()) === JSON.stringify(open), nodes.map(text))
+      for (const state of made.open) {
+        await openRow(made.items[state])
+        const button = one('publish')
+        check('Publish on a ' + state + ' draft', Boolean(button) && !button.props.disabled, text(one('pubbox')))
+      }
+      await shoot('desk-asked-to-publish', '[data-test=desk]')
+      check('says who asked', text(one('detail')).includes('Hermes asks you to publish'), text(one('detail')).slice(0, 300))
+      check('no dead Mark reviewed', !one('mark-reviewed'))
+      await openRow(made.items.staged)
+      check('Apply on a reviewed change', Boolean(one('apply')) && !one('publish'), text(one('pubbox')))
+      await openRow(made.items.published)
+      check('no Publish on a closed item', !one('publish') && !one('apply'))
+    }
+  },
+  'desk-home': {
+    before: step => step('states'),
+    run: async ({ check, made }) => {
+      const home = text(one('drafts'))
+      for (const state of made.open) check(state + ' is listed', home.includes('Draft ' + state), home)
+      check('closed is not', !home.includes('Draft published') && !home.includes('Nothing waits'), home)
+    }
+  },
+  // Nobody clicked a row: the desk opened on its first item, and Hermes writes another one meanwhile.
+  'desk-poll': {
+    before: step => step('draft', { title: 'Draft A, on screen' }),
+    run: async ({ check, made, step, restCalls }) => {
+      const title = () => text(all(n => n.type === 'h2', [one('detail')])[0])
+      check('opens on the first item', title() === 'Draft A, on screen', title())
+      const other = await step('draft', { title: 'Draft B, never opened' })
+      await poll()
+      check('the new item is in the list', queueIds().includes(other.desk_item), queueIds())
+      check('the detail stays', title() === 'Draft A, on screen', title())
+      click(one('publish'))
+      await settle()
+      const posts = restCalls.filter(c => c.startsWith('POST /desk/'))
+      check('publishes the draft on screen', JSON.stringify(posts) === JSON.stringify(['POST /desk/' + made.desk_item + '/publish']), posts)
+      await poll()
+      check('the confirmation stays', title() === 'Draft A, on screen' && text(one('act-done')).startsWith('Published'), text(one('detail')).slice(0, 200))
+      check('no Publish button moved under the pointer', !one('publish'))
+      click(all(n => n.props['data-filter'] === 'seo')[0])
+      await settle()
+      check('a filter changes the list, not the detail', queueIds().length === 0 && title() === 'Draft A, on screen', title())
+      check('the other draft is untouched', (await step('post', { wp_id: other.wp_id })).status === 'draft')
+      click(all(n => n.props['data-filter'] === 'all')[0])
+      await settle()
+      await openRow(other.desk_item)
+      check('a click on a row opens it', title() === 'Draft B, never opened' && Boolean(one('publish')), title())
+    }
+  },
+  'desk-changed': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step, restCalls }) => {
+      const status = async () => (await step('post', { wp_id: made.wp_id })).status
+      await step('update', { wp_id: made.wp_id, content: 'changed before the click' })
+      click(one('publish'))
+      await settle()
+      check('the server refuses the old version', restCalls.includes('POST /desk/' + made.desk_item + '/publish') && (await status()) === 'draft', await status())
+      check('says why', text(one('act-refused')).includes('changed'), text(one('pubbox')))
+      await shoot('desk-changed', '[data-test=desk]')
+      check('announced where it appears', one('item-changed').parent.props.role === 'status')
+      check('Publish waits for a look', Boolean(one('publish')) && one('publish').props.disabled === true, text(one('pubbox')))
+      click(one('seen-new'))
+      await settle()
+      check('focus moves on to Publish', Boolean(focused) && focused.props['data-test'] === 'publish', focused && focused.props['data-test'])
+      check('Publish is back after the look', one('publish').props.disabled === false && !one('item-changed'))
+      await step('update', { wp_id: made.wp_id, content: 'changed while on screen' })
+      await poll()
+      check('a poll with a new version says so', Boolean(one('item-changed')) && one('publish').props.disabled === true, text(one('pubbox')))
+      click(one('seen-new'))
+      await settle()
+      click(one('publish'))
+      await settle()
+      check('then it publishes', (await status()) === 'publish', text(one('pubbox')))
+    }
+  },
+  'desk-older': {
+    before: async step => {
+      await step('published', { n: 25 })
+      return step('draft', { title: 'Draft A' })
+    },
+    run: async ({ check, made }) => {
+      check('the draft and the latest 20', queueIds().length === 21 && queueIds()[0] === made.desk_item, queueIds().length)
+      check('says how many are left out', text(one('show-older')) === 'Show 5 older', text(one('show-older')))
+      click(one('show-older'))
+      await settle()
+      check('focus stays in the list', Boolean(focused) && focused.props['data-test'] === 'queue', focused && focused.props['data-test'])
+      check('shows them all', queueIds().length === 26 && !one('show-older'), queueIds().length)
+      check('the detail stays', detailId() === made.desk_item)
+    }
+  },
+  'desk-discard': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step, restCalls }) => {
+      const posts = () => restCalls.filter(c => c.startsWith('POST /desk/'))
+      const focusOn = () => focused && focused.props['data-test']
+      check('Discard says it opens something', one('discard').props['aria-expanded'] === false)
+      click(one('discard'))
+      await settle()
+      check('and that it is open', one('discard').props['aria-expanded'] === true)
+      check('two buttons, two names', text(one('discard')) !== text(one('discard-run')), text(one('discard-run')))
+      await shoot('desk-discard', '[data-test=desk]')
+      check('asks first and says WordPress keeps it', posts().length === 0 && text(one('discard-box')).includes('Nothing is deleted in WordPress'), text(one('pubbox')))
+      click(one('discard-keep'))
+      await settle()
+      check('Keep it closes the question', !one('discard-box') && posts().length === 0)
+      check('and focus goes back to Discard', focusOn() === 'discard', focusOn())
+      click(one('discard'))
+      await settle()
+      click(one('discard-run'))
+      await settle()
+      check('one discard', JSON.stringify(posts()) === JSON.stringify(['POST /desk/' + made.desk_item + '/discard']), posts())
+      check('focus stays in the item', focusOn() === 'detail', focusOn())
+      check('off the list', queueIds().length === 0, queueIds())
+      check('no Publish and no second Discard', !one('publish') && !one('discard'), text(one('pubbox')))
+      check('the draft is still in WordPress', (await step('post', { wp_id: made.wp_id })).status === 'draft')
+    }
+  },
+  'desk-review': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step }) => {
+      const state = async () => (await step('item', { id: made.desk_item })).state
+      await step('update', { wp_id: made.wp_id, content: 'changed before the click' })
+      click(one('mark-reviewed'))
+      await settle()
+      check('a text nobody saw is not reviewed', (await state()) === 'waiting', await state())
+      check('says why', text(one('pubbox')).includes('changed after this page read it') && Boolean(one('item-changed')), text(one('pubbox')))
+      check('Mark reviewed waits for a look', one('mark-reviewed').props.disabled === true)
+      click(one('seen-new'))
+      await settle()
+      check('the reason goes with the look', !text(one('pubbox')).includes('changed after this page read it'), text(one('pubbox')))
+      click(one('mark-reviewed'))
+      await settle()
+      check('then it is reviewed', (await state()) === 'reviewed', await state())
+    }
+  },
+  // WordPress accepts the write but drops the tags; the copy stays and can be applied again.
+  'desk-partial': {
+    before: step => step('partial'),
+    run: async ({ check, made, step }) => {
+      click(one('apply'))
+      await settle()
+      const result = one('act-done')
+      const said = text(result)
+      check('does not say Applied', !said.includes('Applied') && said.includes('not confirmed the whole change'), said)
+      check('names what is missing', said.includes('WordPress did not take tags, SEO description.') && said.includes('is kept'), said)
+      check('as a warning', Boolean(result) && !String(result.props.className).includes('wpb-info'), result && result.props.className)
+      check('the item still waits', (await step('item', { id: made.desk_item })).state === 'waiting' && Boolean(one('apply')))
+      await shoot('desk-not-confirmed', '[data-test=desk]')
+    }
+  },
+  'desk-notes': {
+    before: step => step('held-back'),
+    run: async ({ check, step }) => {
+      click(one('publish'))
+      await settle()
+      check('pending is not published', !text(one('act-done')).startsWith('Published') && text(one('act-done')).includes('reads it back as pending'), text(one('act-done')))
+      const kept = await step('copy-stays')
+      await poll()
+      await openRow(kept.desk_item)
+      click(one('apply'))
+      await settle()
+      check('a note is shown with Applied', text(one('act-done')).startsWith('Applied.') && text(one('act-done')).includes('is still in WordPress; delete it there'), text(one('act-done')))
+      check('and is no warning', String(one('act-done').props.className).includes('wpb-info'))
+    }
+  },
+  'desk-back': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step }) => {
+      const b = await step('draft', { title: 'Draft B' })
+      await poll()
+      check('starts on A', detailId() === made.desk_item)
+      await openRow(b.desk_item)
+      setHash('/wpbruecke?view=desk&item=' + b.desk_item)
+      await settle()
+      check('a click opens B', detailId() === b.desk_item)
+      setHash('/wpbruecke?view=desk')
+      await settle()
+      check('Back shows A again', detailId() === made.desk_item, detailId())
+    }
+  },
+  'desk-profile': {
+    before: step => step('draft', { title: 'Draft of profile one' }),
+    run: async ({ check, made, step }) => {
+      const other = await step('swap')
+      host.state.profile.set('two')
+      await settle()
+      check('the other profile opens on its own item', detailId() === other.desk_item, text(one('detail')))
+      const away = async () => {
+        await step('swap-back')
+        host.state.profile.set('default')
+        await settle()
+        await poll()
+        check('back on the first one', detailId() === made.desk_item && Boolean(one('publish')), text(one('detail')))
+        check('its row is marked', all(n => n.props['data-item'] === made.desk_item && n.props['aria-selected'] === true).length === 1)
+        await step('swap-again')
+        host.state.profile.set('two')
+        await settle()
+        await poll()
+      }
+      await refusedClick(check, step, other, away)
+      // The first profile's item is named in the address now, so the second profile does not know it.
+      await step('swap-back')
+      host.state.profile.set('default')
+      await settle()
+      await openRow(made.desk_item)
+      setHash('/wpbruecke?view=desk&item=' + made.desk_item)
+      await step('swap-again')
+      host.state.profile.set('two')
+      await settle()
+      await poll()
+      await poll()
+      check('and keeps its own item in hand', detailId() === other.desk_item && Boolean(one('publish')) && one('publish').props.disabled === true && inHand().note === 'shorter, please', text(one('pubbox')))
+    }
+  },
+  'desk-unknown': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step }) => {
+      check('shows an item of this desk', detailId() === made.desk_item, text(one('detail')))
+      check('and says the other one is not here', text(one('item-unknown')).includes('not on this desk'), text(one('desk')).slice(0, 300))
+      await refusedClick(check, step, made, async () => {
+        await poll()
+        await poll()
+      })
+      check('the notice stays', Boolean(one('item-unknown')))
+      await openRow(made.desk_item)
+      check('the note goes with a click', !one('item-unknown'))
+    }
+  },
+  // Hermes does not answer one poll: the page says so and comes back with what the person had in hand.
+  'desk-outage': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step }) => {
+      await step('draft', { title: 'Draft B, newer' })
+      await refusedClick(check, step, made, async () => {
+        await step('down', { down: true })
+        await poll()
+        check('the outage is on screen', !one('publish'))
+        await step('down', { down: false })
+        await poll()
+      })
+    }
+  },
+  // Hermes answers one poll of the open item with 404, as it does while the plugin is switched off and on.
+  'desk-blip': {
+    before: step => step('draft', { title: 'Draft A' }),
+    run: async ({ check, made, step }) => {
+      const other = await step('draft', { title: 'Draft B, newer' })
+      await poll()
+      await openRow(made.desk_item)
+      for (const clicked of [false, true]) {
+        await step('lost', { lost: true })
+        await poll()
+        check('no other item takes its place meanwhile' + (clicked ? ' again' : ''), detailId() !== other.desk_item && !one('item-unknown'), text(one('desk')).slice(0, 300))
+        await step('lost', { lost: false })
+        await poll()
+        if (clicked) await openRow(made.desk_item)
+        check('the item is open again' + (clicked ? ' after a click' : ''), detailId() === made.desk_item && !one('item-unknown') && Boolean(one('publish')), text(one('desk')).slice(0, 300))
+        await openRow(other.desk_item)
+        await openRow(made.desk_item)
+        check('and opens from the list', detailId() === made.desk_item, detailId())
+      }
+    }
+  },
+  // A copy another Hermes profile staged: this desk knows neither its age nor whether it belongs to that page.
+  'desk-elsewhere': {
+    before: step => step('elsewhere'),
+    run: async ({ check, made }) => {
+      check('shows the copy', detailId() === made.desk_item, text(one('detail')).slice(0, 200))
+      check('no Apply and no Publish here', !one('apply') && !one('publish') && !one('schedule'))
+      check('a button to the review screen', Boolean(one('review-link')) && !one('review-link').props.disabled, text(one('pubbox')))
+      check('and the reason', text(one('pub-why')).includes('names its live page'), text(one('pubbox')))
+    }
+  },
+  'desk-past-date': {
+    before: step => step('past-date'),
+    run: async ({ check }) => {
+      type(one('schedule-date'), '2020-01-01T10:00')
+      await settle()
+      click(one('schedule'))
+      await settle()
+      const said = text(one('act-done'))
+      check('says first that the post is live', said.startsWith('The post is live now.') && said.includes('not in the future'), said)
+      check('as a warning', !String(one('act-done').props.className).includes('wpb-info'))
+    }
+  },
+  // The card of an old post in a chat: its item is not among the latest 20 any more.
+  'draft-card': {
+    before: step => step('published', { n: 25 }),
+    run: async ({ check, restCalls }) => {
+      check('finds its item', text(one('wp-draft')).includes('Old 0'), text(one('wp-draft')))
+      const desks = restCalls.filter(c => c.startsWith('GET /desk'))
+      check('asks for its own post only', JSON.stringify([...new Set(desks)]) === JSON.stringify(['GET /desk?site=s&post=1000']), desks)
+    }
+  }
+}
 
 // ── one case: mount the page, check what a person sees ───────────────────────────────────────
 export async function runCase(plugin, scenarioName, shim, { container } = {}) {
@@ -511,17 +914,43 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
   const opened = []
   const contributions = []
   let settingsPage = null
+  const deskUrl = IN_BROWSER ? '/api' : process.env.WPB_DESK_URL
+  const send = async (method, path, body) => {
+    const res = await fetch(deskUrl + path, { method, ...(method === 'GET' ? {} : { body: JSON.stringify(body || {}) }) })
+    const raw = await res.text()
+    if (res.status >= 400) throw new Error(res.status + ': ' + raw)
+    return JSON.parse(raw)
+  }
+  const step = (name, body) => send('POST', '/_test/' + name, body)
+  let emptied = false
+  let passwordGone = false
+  let settingsFail = sc.settingsFail || 0
+  host.request = (...args) => {
+    hostCalls.push({ name: 'request', args })
+    if (settingsFail-- > 0) return Promise.resolve({ ok: false, message: 'The settings are locked.' })
+    emptied = true
+    return Promise.resolve({ ok: true })
+  }
   const answer = path => {
     const p = path.split('?')[0]
     if (p === '/overview') return overview(sc.rows)
     if (/^\/sites\/[^/]+\/activity$/.test(p)) return ACTIVITY
     if (p === '/groups') {
       if (sc.groupsError instanceof Error) throw sc.groupsError
-      return groups(sc.rows)
+      const out = groups(sc.rows)
+      if (sc.revokes) for (const g of out.groups) Object.assign(g, passwordGone ? { set: false, fp: null } : {}, emptied ? { url: '', user: '', state: 'group_empty', site_id: restCalls.some(c => c.startsWith('DELETE ')) ? null : g.site_id } : { check: { state: 'confirmed', username: 'hermes', message: 'Connected.' } })
+      return out
+    }
+    if (p.endsWith('/revoke')) {
+      const ok = sc.revokes.shift()
+      return ok ? { ok: true, revoked: true, message: 'WordPress deleted the application password of Site 1.' }
+        : { ok: false, revoked: false, message: 'The site did not answer (timeout).' }
     }
     if (p.startsWith('/sites/')) {
       const row = sc.rows.find(r => r.id === decodeURIComponent(p.slice(7))) || sc.rows[0]
-      return siteDetail(row, sc.connector)
+      const detail = siteDetail(row, sc.connector)
+      if (sc.pack) detail.site.packs.generatepress = true
+      return detail
     }
     if (p === '/connector-package') {
       if (sc.pkg instanceof Error) throw sc.pkg
@@ -529,14 +958,21 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
     }
     if (p === '/desk') return { ok: true, items: [], counts: { waiting: 0 } }
     if (p === '/seo') return { ok: true, reports: [], site_report: null }
-    if (p === '/build') return { ok: true, runs: [] }
+    if (p === '/build') return { ok: true, runs: sc.bySite ? sc.bySite[path.split('site=')[1]] : sc.runs || [] }
     return { ok: true }
   }
   const ctx = {
     rest: async (path, opts) => {
-      restCalls.push(((opts && opts.method) || 'GET') + ' ' + path)
-      await new Promise(r => setTimeout(r, 0))
-      return JSON.parse(JSON.stringify(answer(path)))
+      const method = (opts && opts.method) || 'GET'
+      restCalls.push(method + ' ' + path)
+      restPending += 1
+      try {
+        if (sc.desk) return await send(method, path, opts && opts.body)
+        await new Promise(r => setTimeout(r, 0))
+        return JSON.parse(JSON.stringify(answer(path)))
+      } finally {
+        restPending -= 1
+      }
     },
     register: c => (contributions.push(c), () => {}),
     registerSettingsPage: p => ((settingsPage = p), () => {}),
@@ -545,9 +981,15 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
     storage: { get: (key, fallback) => fallback, set: () => {} },
     os: { openExternal: async href => (opened.push(href), true) }
   }
+  let made = null
+  if (sc.desk) {
+    await step('reset')
+    made = await DESK_CASES[scenarioName].before(step)
+  }
   setHash(sc.hash)
   plugin.register(ctx)
-  const page = sc.settingsPage ? settingsPage : contributions.find(c => c.area === ROUTES_AREA)
+  const card = contributions.find(c => c.area === TRANSCRIPT_DIRECTIVE_AREA)
+  const page = sc.settingsPage ? settingsPage : sc.directive ? { render: () => card.data.render({ attrs: sc.directive }) } : contributions.find(c => c.area === ROUTES_AREA)
   if (!page) throw new Error('no registered ' + (sc.settingsPage ? 'settings page' : 'route page'))
   if (container) mountDom(page.render(), container)
   else mount(page.render())
@@ -570,7 +1012,7 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
     got.connector = { line, cli, download: download.length, install: install.length }
     const wantsGet = scenarioName === 'settings-missing' || scenarioName === 'settings-older' || scenarioName === 'settings-ssh' || scenarioName === 'settings-fail'
     if (scenarioName === 'settings-older') check('badge older', line.includes('v0.1.0 · older than needed'), line)
-    else if (scenarioName === 'settings-current') check('badge current', line.includes('v0.7.0') && !line.includes('older'), line)
+    else if (scenarioName === 'settings-current') check('badge current', line.includes('v' + CONNECTOR) && !line.includes('older'), line)
     else check('badge not installed', line.includes('not installed'), line)
     if (!wantsGet) {
       check('nothing to get', getBlock.length === 0 && postCount() === 0, { blocks: getBlock.length, posts: postCount() })
@@ -658,6 +1100,72 @@ export async function runCase(plugin, scenarioName, shim, { container } = {}) {
     const expected = sc.groupsError ? '/settings?tab=plugins&agent=wpbruecke&profile=default' : '/settings?tab=plugins&agent=wpbruecke'
     check('navigates to Site 1–16 settings form', navs.length === 1 && navs[0] === expected, { navs, expected })
   }
+  if (sc.revokes) {
+    const button = async name => {
+      const node = byTest(name)[0]
+      const ok = click(node)
+      await settle()
+      return ok
+    }
+    const wrote = () => ({ emptied: hostCalls.filter(c => c.name === 'request').length, deleted: restCalls.filter(c => c.startsWith('DELETE ')).length })
+    const revoked = () => restCalls.filter(c => c.endsWith('/revoke')).length
+    const panel = () => byTest('remove-panel').map(text).join('')
+    await button('remove')
+    await button('remove-run')
+    await shoot('remove-revoke-failed', '[data-test=connect]')
+    check('stops after the failed revoke', JSON.stringify(wrote()) === '{"emptied":0,"deleted":0}', wrote())
+    check('says the password may still work', panel().includes('The site did not answer') && panel().includes('may still open this site'), panel())
+    if (scenarioName === 'remove-by-hand') {
+      await button('remove-anyway')
+      check('the settings are locked', wrote().emptied === 1 && wrote().deleted === 0 && Boolean(byTest('remove-settings')[0]), wrote())
+      // The settings form takes the page down; there the person empties all three fields and comes back.
+      passwordGone = true
+      await host.request()
+      remount(page.render())
+      await settle()
+      check('Finish removing removes', (await button('finish-remove')) && wrote().deleted === 1, wrote())
+      const notice = byTest('removed')[0]
+      check('the notice still names the open password', Boolean(notice) && text(notice).includes('was not revoked') && !String(notice.props.className).includes('wpb-info'), notice && text(notice))
+    } else if (scenarioName === 'remove-refused') {
+      check('Remove anyway removes', (await button('remove-anyway')) && JSON.stringify(wrote()) === '{"emptied":1,"deleted":1}' && revoked() === 1, { ...wrote(), revoked: revoked() })
+      const notice = byTest('removed')[0]
+      check('the notice names what is left to do', Boolean(notice) && text(notice).includes('was not revoked') && !String(notice.props.className).includes('wpb-info'), notice && [notice.props.className, text(notice)])
+    } else {
+      await button('remove-run')
+      check('Try again revokes, then the settings fail', revoked() === 2 && JSON.stringify(wrote()) === '{"emptied":1,"deleted":0}', { ...wrote(), revoked: revoked() })
+      await button('remove-run')
+      check('a revoked password is not revoked again', revoked() === 2 && JSON.stringify(wrote()) === '{"emptied":2,"deleted":1}', { ...wrote(), revoked: revoked() })
+      const notice = byTest('removed')[0]
+      check('a clean notice', Boolean(notice) && String(notice.props.className).includes('wpb-info') && !text(notice).includes('was not revoked'), notice && text(notice))
+    }
+  }
+  if (scenarioName === 'build-switch') {
+    const shown = () => byTest('run-select').filter(n => String(n.props.className).includes('primary')).map(text).join()
+    click(byTest('run-select').find(n => text(n) === 'Run a-1'))
+    await settle()
+    check('picks a run of the first site', shown() === 'Run a-1', shown())
+    byTest('site-picker')[0].props.onChange({ target: { value: 'news' } })
+    await settle()
+    check('the other site opens on its newest run', shown() === 'Run b-1', shown())
+    sc.bySite.news.push(buildRun('b-2', 5))
+    await poll()
+    check('and stays on it', shown() === 'Run b-1', shown())
+    click(byTest('gate-pass')[0])
+    await settle()
+    const gates = restCalls.filter(c => c.endsWith('/gate'))
+    check('passes the gate of the run on screen', JSON.stringify(gates) === JSON.stringify(['POST /build/b-1/gate']), gates)
+  }
+  if (scenarioName === 'build-poll') {
+    // Another run is updated meanwhile and sorts first; the gate on screen belongs to run-a.
+    sc.runs.push(buildRun('run-b', 5))
+    await poll()
+    check('both runs are listed', byTest('run-select').length === 2)
+    click(byTest('gate-pass')[0])
+    await settle()
+    const gates = restCalls.filter(c => c.endsWith('/gate'))
+    check('passes the gate of the run on screen', JSON.stringify(gates) === JSON.stringify(['POST /build/run-a/gate']), gates)
+  }
+  if (sc.desk) await DESK_CASES[scenarioName].run({ check, made, step, restCalls, opened, contributions })
   check('no window.open', windowOpens.length === 0, windowOpens)
   got.ok = Object.values(got.checks).every(v => v === true)
   return got
@@ -756,7 +1264,10 @@ const SHOTS = {
   'settings-missing/without': ['connector-cli', '[data-test=settings] .wpb-panel'],
   'fleet/with': ['card-broken-elementor', '[data-test=fleet]'],
   'activity-closed/with': ['activity-closed', '[data-test=site-home]'],
-  'activity-open/with': ['activity-open', '[data-test=activity]']
+  'activity-open/with': ['activity-open', '[data-test=activity]'],
+  'desk-older/with': ['desk-older', '[data-test=desk]'],
+  'desk-poll/with': ['desk-two-drafts', '[data-test=desk]'],
+  'remove-refused/with': ['remove-notice', '[data-test=connect]']
 }
 
 async function chromiumMain(pluginPath, outDir) {
@@ -783,11 +1294,34 @@ async function chromiumMain(pluginPath, outDir) {
     for (const c of CASES) {
       const [scenario, shim] = c.split('/')
       const page = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 2 })
+      // A picture of one element, downscaled to WebP; the cases take one in the middle of a journey too.
+      const shoot = async (name, selector) => {
+        const target = page.locator(selector).first()
+        const png = await target.screenshot()
+        const webp = await page.evaluate(async b64 => {
+          const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0))
+          const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+          const canvas = new OffscreenCanvas(Math.round(bmp.width / 2), Math.round(bmp.height / 2))
+          canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height)
+          const out = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/webp', quality: 0.8 })).arrayBuffer())
+          let s = ''
+          for (let i = 0; i < out.length; i += 0x8000) s += String.fromCharCode(...out.subarray(i, i + 0x8000))
+          return btoa(s)
+        }, png.toString('base64'))
+        fs.writeFileSync(path.join(outDir, name + '.webp'), Buffer.from(webp, 'base64'))
+      }
+      await page.exposeFunction('wpbShoot', shoot)
       const consoleErrors = []
-      page.on('console', m => m.type() === 'error' && consoleErrors.push(m.text()))
+      // Desktop reads routes over its own bridge, so a refused click logs no network error there.
+      page.on('console', m => m.type() === 'error' && !m.location().url.includes('/api/') && consoleErrors.push(m.text()))
       page.on('pageerror', e => consoleErrors.push(String(e)))
-      await page.route('http://wpb.harness/**', route => {
+      await page.route('http://wpb.harness/**', async route => {
         const url = new URL(route.request().url())
+        if (url.pathname.startsWith('/api/')) {
+          const method = route.request().method()
+          const res = await fetch(process.env.WPB_DESK_URL + url.pathname.slice(4) + url.search, { method, ...(method === 'GET' ? {} : { body: route.request().postData() || '{}' }) })
+          return route.fulfill({ status: res.status, body: await res.text(), contentType: 'application/json' })
+        }
         const file = url.pathname.startsWith('/desktop/') && css
           ? path.join(path.dirname(css), path.basename(url.pathname))
           : path.join(work, path.basename(url.pathname))
@@ -809,19 +1343,7 @@ async function chromiumMain(pluginPath, outDir) {
       }
       const shot = SHOTS[c]
       if (shot) {
-        const target = page.locator(shot[1]).first()
-        const png = await target.screenshot()
-        const webp = await page.evaluate(async b64 => {
-          const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0))
-          const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
-          const canvas = new OffscreenCanvas(Math.round(bmp.width / 2), Math.round(bmp.height / 2))
-          canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height)
-          const out = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/webp', quality: 0.8 })).arrayBuffer())
-          let s = ''
-          for (let i = 0; i < out.length; i += 0x8000) s += String.fromCharCode(...out.subarray(i, i + 0x8000))
-          return btoa(s)
-        }, png.toString('base64'))
-        fs.writeFileSync(path.join(outDir, shot[0] + '.webp'), Buffer.from(webp, 'base64'))
+        await shoot(...shot)
         result.shot = shot[0] + '.webp'
       }
       process.stdout.write('RESULT ' + JSON.stringify(result) + '\n')

@@ -9,7 +9,7 @@
  * POST   /changeset              edit_posts: stages ops validated against the PHP kind table (R3).
  * DELETE /changeset/{op}         edit_posts: removes one staged op.
  * DELETE /changeset              edit_posts: clears all staged ops.
- * POST   /changeset/preview-link edit_posts: returns signed preview link {url, expires_at, set_hash}.
+ * POST   /changeset/preview-link edit_posts, and edit_post for an unpublished post_id: returns signed preview link {url, expires_at, set_hash}.
  * GET    /site-health            edit_posts: mailer plugin & configured state only, no credentials.
  *
  * @package WPBrueckeConnector
@@ -37,6 +37,18 @@ function wpbruecke_rest_can_edit_posts() {
 function wpbruecke_rest_can_edit_post( $request ) {
 	$post_id = absint( $request->get_param( 'post_id' ) );
 	return $post_id > 0 && is_user_logged_in() && current_user_can( 'edit_post', $post_id );
+}
+
+/**
+ * User who may stage, and may see the post the preview is asked for: a published one, or one the user can edit.
+ *
+ * @param WP_REST_Request $request Request.
+ * @return bool
+ */
+function wpbruecke_rest_can_preview_changeset( $request ) {
+	$post = get_post( absint( $request->get_param( 'post_id' ) ) );
+	return wpbruecke_rest_can_edit_posts()
+		&& ( ! $request->get_param( 'post_id' ) || ! $post || 'publish' === $post->post_status || current_user_can( 'edit_post', $post->ID ) );
 }
 
 /**
@@ -149,10 +161,14 @@ function wpbruecke_rest_changeset_remove( $request ) {
 /**
  * DELETE /changeset.
  *
- * @return WP_REST_Response
+ * @return WP_REST_Response|WP_Error
  */
 function wpbruecke_rest_changeset_clear() {
-	$response = rest_ensure_response( wpbruecke_changeset_clear() );
+	$result = wpbruecke_changeset_clear();
+	if ( is_wp_error( $result ) ) {
+		return $result;
+	}
+	$response = rest_ensure_response( $result );
 	$response->header( 'Cache-Control', 'no-store' );
 	return $response;
 }
@@ -276,7 +292,7 @@ function wpbruecke_register_rest_routes() {
 		array(
 			'methods'             => WP_REST_Server::CREATABLE,
 			'callback'            => 'wpbruecke_rest_changeset_preview_link',
-			'permission_callback' => 'wpbruecke_rest_can_edit_posts',
+			'permission_callback' => 'wpbruecke_rest_can_preview_changeset',
 			'args'                => array(
 				'path'    => array(
 					'type'              => 'string',

@@ -27,9 +27,9 @@ custom JS, multi-step forms, or payment fields.
 | `list-forms` | read | no | `POST fluentforms/list-forms` | paginated list of forms |
 | `get-form` | read | no | `POST fluentforms/get-form` | full definition of one form |
 | `create-form` | drafts | two-step | `POST fluentforms/create-form` | create an unpublished single-step form (honeypot on by default) |
-| `update-form-fields` | drafts | two-step | `POST fluentforms/update-form-fields` | replace fields on a single-step form (incl. `gdpr_agreement`) |
+| `update-form-fields` | drafts | two-step | `POST fluentforms/update-form-fields` | replace fields on a single-step form (incl. `gdpr_agreement`); a published form changes at once |
 | `get-form-styling` | read | no | `POST fluentforms/get-form-styling` | read form preset and CSS |
-| `update-form-styling` | drafts | two-step | `POST fluentforms/update-form-styling` | style from tokens (CSS at Editor+, else `ffs_inherit_theme`) |
+| `update-form-styling` | drafts | two-step | `POST fluentforms/update-form-styling` | style from tokens (CSS at Editor+, else `ffs_inherit_theme`); a published form changes at once |
 | `fluentform/list-email-notifications` | read | no | `POST fluentforms/fluentform/list-email-notifications` | list email notifications on a form |
-| `fluentform/upsert-email-notification` | drafts | two-step | `POST fluentforms/fluentform/upsert-email-notification` | create/update notification to an admin-saved recipient only |
+| `fluentform/upsert-email-notification` | drafts | two-step | `POST fluentforms/fluentform/upsert-email-notification` | create/update notification to an admin-saved recipient only; a published form changes at once |
 | `embed` | drafts | no | `POST fluentforms/embed` | embed form (`fluentfom/guten-block` or shortcode) in a draft or staged copy |

@@ -1,0 +1,32 @@
+# Lints the WordPress connector and runs its PHP tests (tests/php, a stub WordPress, no network) on the
+# oldest PHP it supports and on a current one. The PHP images are pinned by digest.
+name: connector-php
+
+on:
+  push:
+    paths: [connector/**, tests/php/**, .github/workflows/connector-php.yml]
+  pull_request:
+    paths: [connector/**, tests/php/**, .github/workflows/connector-php.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - php:7.4-cli-alpine@sha256:0d67d81f60f4a400f1b68e3a41e910c98c5e08f49e515f6855561a0f24d37852
+          - php:8.3-cli-alpine@sha256:b81219eb5ea552160b50778b391694647dd49b75436365358052e1cbb01359a6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint and test
+        run: docker run --rm --network none -v "$PWD:/w:ro" -w /w "$IMAGE" sh tests/php/run.sh
+        env:
+          IMAGE: ${{ matrix.image }}

@@ -57,6 +57,16 @@ def register(plugin, ctx):
     plugin.register(ctx)
 
 
+@pytest.mark.parametrize("broken", ["key_slot: .inf\n", "key_slot: [1]\n", "url: [\n", "- a\n"])
+def test_a_broken_file_does_not_stop_the_others_from_moving(old_install, broken):
+    pytest.importorskip("hermes_yaml")
+    tmp_path, plugin = old_install
+    (tmp_path / "sites" / "a.yaml").write_text(broken, encoding="utf-8")
+    ctx = Ctx(tmp_path)
+    register(plugin, ctx)
+    assert ctx.config == {"site3_url": "https://shop.example", "site3_user": "hermes-drafter"}
+
+
 def test_a_010_site_moves_into_its_group_once(old_install):
     tmp_path, plugin = old_install
     ctx = Ctx(tmp_path)

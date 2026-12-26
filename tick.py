@@ -111,7 +111,7 @@ def _tick(rt: Any, now: float, digest: bool) -> dict:
     lines, sites_seen = [], []
     for site in rt.sites.all():
         if "error" in site:
-            lines.append(f"{site['id']}: site file does not validate ({site['error']})")
+            lines.append(f"{site['id']}: {site['error']}")
             continue
         sid = site["id"]
         sites_seen.append(sid)

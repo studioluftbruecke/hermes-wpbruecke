@@ -1,6 +1,6 @@
 # How WPBrücke is tested
 
-WPBrücke is proven in four places. Each one catches a different kind of fault, and none of them
+WPBrücke is proven in five places. Each one catches a different kind of fault, and none of them
 replaces the others. This page says what each place proves, how to run it, and what none of them
 proves yet.
 
@@ -43,11 +43,28 @@ answer, the refusal and its code, and the requests that were or were not sent. A
   plugin ships satisfies every pack, so `wp_doctor` names no connector update for it
   (`test_v05_release.py`).
 
+## The connector's PHP
+
+`tests/php/run.sh` lints every connector file and runs `tests/php/test-*.php`, which load the real
+connector over a small stand-in for WordPress (`wp-stub.php`): stage, the review screen, Apply, Undo,
+Discard, who may call which route, and the Elementor, WooCommerce and FluentCRM routes. It needs PHP
+and nothing else:
+
+```bash
+sh tests/php/run.sh                                                               # php on PATH
+docker run --rm -v "$PWD:/w" -w /w php:7.4-cli-alpine sh tests/php/run.sh       # no php installed
+```
+
+`tests/test_connector_php.py` runs it from pytest and prints a warning when the machine has no PHP. The
+`connector-php` workflow runs it on PHP 7.4 and 8.3 for every change to the connector. Every fix to
+the connector gets a check there that fails without it.
+
 ## The page harness
 
 `tests/desktop_page_harness.mjs` renders `desktop/plugin.js` in Chromium with a fake Desktop SDK
 and checks each page state: the site cards, the badges, the connector buttons, and the Activity
-disclosure closed until opened. `tests/test_desktop_page.py` runs it and skips without Playwright
+disclosure closed until opened. Its desk cases click through real desk items, which `desk_fakes.py`
+serves over HTTP from the plugin's own route handlers, while Hermes writes another draft. `tests/test_desktop_page.py` runs it and skips without Playwright
 (set `PLAYWRIGHT_FROM` to a folder whose `node_modules` holds it). `tests/test_proof_chromium.py`
 runs the proof runner in a real Chromium against a local server and skips without Chromium.
 

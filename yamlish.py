@@ -15,6 +15,14 @@ from typing import Any
 _PLAIN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 
 
+# Characters YAML refuses or takes for a line break when they stand unescaped in a quoted text.
+_ESCAPED_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufeff\ufffe\uffff]")
+
+
+def _quoted(text: str) -> str:
+    return _ESCAPED_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", json.dumps(text, ensure_ascii=False))
+
+
 def _scalar(value: Any) -> str:
     if value is None:
         return "null"
@@ -24,7 +32,7 @@ def _scalar(value: Any) -> str:
         return "false"
     if isinstance(value, (int, float)):
         return json.dumps(value)
-    return json.dumps(str(value), ensure_ascii=False)
+    return _quoted(str(value))
 
 
 def _key(key: Any) -> str:
@@ -71,7 +79,43 @@ def dump(data: dict, header: str = "") -> str:
 
 # --- loading ------------------------------------------------------------------------------------
 
+MAX_CHARS = 5_000_000
+
+
+def _refuse_deep(text: str, depth: int = 100) -> None:
+    """Some thousands of nested values crash Python itself, and Hermes with it. So the parser's own events are
+    counted before anything is built from them; brackets in a text or a comment are no nesting."""
+    if len(text) > MAX_CHARS:
+        raise ValueError(f"it is larger than {MAX_CHARS:,} characters")
+    if not _may_be_deep(text, depth):
+        return
+    try:
+        from ruamel.yaml import YAML  # what Hermes' parser is made of
+        from ruamel.yaml.error import YAMLError
+    except ImportError:
+        return  # then _subset_load or PyYAML reads it: the plugin's own tests without Hermes
+    for pure in (False, True):  # as Hermes does: what the fast parser refuses, the other one reads again
+        parser, level = YAML(typ="safe", pure=pure), 0
+        parser.version = (1, 1)
+        try:
+            for event in parser.parse(text):
+                kind = type(event).__name__
+                level += {"SequenceStartEvent": 1, "MappingStartEvent": 1, "SequenceEndEvent": -1, "MappingEndEvent": -1}.get(kind, 0)
+                if level > depth:
+                    raise ValueError("it is nested too deeply")
+            return
+        except YAMLError:
+            continue  # load() names the fault
+
+
+def _may_be_deep(text: str, depth: int) -> bool:
+    """False for almost every file, which then needs no second reading: too few signs of nesting in it."""
+    return (sum(map(text.count, "[{")) + text.count("- ") + text.count("? ") + text.count("-\t") + text.count("?\t") > depth
+            or re.search(r"(?m)^[ \t]{%d}" % depth, text) is not None)
+
+
 def load(text: str) -> dict:
+    _refuse_deep(text)
     try:
         import hermes_yaml as yaml  # Hermes' own parser (every real run)
     except ImportError:
@@ -80,7 +124,14 @@ def load(text: str) -> dict:
         except ImportError:
             yaml = None
     if yaml is not None:
-        data = yaml.safe_load(text) or {}
+        try:
+            data = yaml.safe_load(text) or {}
+        except RecursionError:
+            raise ValueError("it is nested too deeply") from None
+        except Exception as e:  # the parser's own errors are no ValueError
+            mark = getattr(e, "problem_mark", None)
+            where = f" (line {mark.line + 1})" if mark else ""
+            raise ValueError(f"not valid YAML{where}: {getattr(e, 'problem', None) or e}") from None
     else:
         data = _subset_load(text)
     if not isinstance(data, dict):

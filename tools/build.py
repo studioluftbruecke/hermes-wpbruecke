@@ -292,6 +292,7 @@ def _compile_page_markup(
     pro = _gb_pro_active(facts, inspect_data)
     mode = (run.get("mode") if run else None) or ("generateblocks" if _gb_active(facts) else "core")
     brand = (run.get("brand") if run else None) or {}
+    cache_dir = rt.store.dir("cache")
 
     block_tree = args.get("blocks")
     sections = args.get("sections")
@@ -303,14 +304,15 @@ def _compile_page_markup(
         _check_dynamic_tags(rt, site, block_tree, facts, context="build_page blocks", inspect_data=inspect_data)
         resolved = _resolve_images_in_tree(rt, site, block_tree) if upload_images else block_tree
         seed = f"{run['id']}-{args.get('slug') or args.get('title')}" if (run and not upload_images) else None
-        return gp_blocks.page_from_blocks(resolved, seed=seed, taken=taken, gb_version=gb_ver)
+        return gp_blocks.page_from_blocks(resolved, seed=seed, taken=taken, gb_version=gb_ver, cache_dir=cache_dir)
 
     if not isinstance(sections, list) or not sections:
         raise ValueError("build_page needs sections or blocks")
     _check_dynamic_tags(rt, site, sections, facts, context="build_page sections", inspect_data=inspect_data)
     resolved = _resolve_images_in_tree(rt, site, sections) if upload_images else sections
     seed = f"{run['id']}-{args.get('slug') or args.get('title')}" if run else None
-    return gp_blocks.page_from_section_plan(resolved, brand, mode, seed=seed, pro=pro, taken=taken, gb_version=gb_ver)
+    return gp_blocks.page_from_section_plan(resolved, brand, mode, seed=seed, pro=pro, taken=taken, gb_version=gb_ver,
+                                            cache_dir=cache_dir)
 
 
 def draft_args(rt: Runtime, args: dict, *, upload_images: bool = False) -> dict:
@@ -353,7 +355,7 @@ def edit_draft_args(rt: Runtime, args: dict) -> dict:
     _check_dynamic_tags(rt, site, raw_content, facts, context=f"{ptype} {int(pid)}", inspect_data=inspect_data)
     taken = set((inspect_data or {}).get("used_uids") or [])
     gb_ver = _gb_version(facts, inspect_data)
-    res = gp_edits.apply_edits(raw_content, ops, taken=taken, gb_version=gb_ver)
+    res = gp_edits.apply_edits(raw_content, ops, taken=taken, gb_version=gb_ver, cache_dir=rt.store.dir("cache"))
     is_live = post.get("status") in ("publish", "future", "private")
     draft_action = "stage" if is_live else "update"
     note = str(args.get("note") or (f"build run {run['id']}: edit {ptype} {pid}" if run else f"edit_page {ptype} {pid}"))
@@ -539,6 +541,7 @@ def handle(rt: Runtime, args: dict, run_draft: Optional[Callable[[dict], dict]] 
 
 
 def _page_layout(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str]:
+    from . import draft as draft_mod
     try:
         site, _ = resolve_site_and_run(rt, args)
         refusal = rt.require(site, "build_write")
@@ -556,6 +559,8 @@ def _page_layout(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str]:
             return {"ok": False, "error": "not_approved",
                     "message": "Setting page layout needs approval from the write gate. Nothing was sent."}, "refused"
         resp = rt.client(site).post(f"/wp-json/wpbruecke/v1/gp/page-layout/{int(pid)}", {"meta": meta})
+        desk = Desk(rt.store)
+        draft_mod.mark_changed(desk, desk.find(site["id"], int(pid)))
         return {"ok": True, "site": site["id"], "post_id": int(pid), "layout": resp.get("layout"),
                 "written": resp.get("written")}, "ok"
     except (NotFound, ValueError) as e:
@@ -674,6 +679,7 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
                 "meta": dict(spec["meta"]),
             })
             wp_id = post.get("id")
+            held = legal_mod.is_legal_skeleton(post)  # WordPress keeps the marker only with connector 0.7.0 or newer
             item = desk.create(
                 site=site["id"],
                 site_url=site["url"],
@@ -684,7 +690,8 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
                 created_by="hermes",
                 link=post.get("link") or "",
                 live_status=post.get("status") or "draft",
-                note="BLOCKING GO-LIVE WARNING: Legal skeleton marked 'Needs your legal text' (noindex; publish refused until confirmed on WPBrücke Review).",
+                note=("Legal skeleton marked 'Needs your legal text' (noindex; publishing is refused until confirmed on "
+                      "WPBrücke Review)." if held else legal_mod.NOT_HELD),
             )
             created.append({
                 "key": spec["key"],
@@ -693,6 +700,7 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
                 "slug": spec["slug"],
                 "status": post.get("status") or "draft",
                 "skeleton": True,
+                "publish_blocked": held,
                 "desk_item": item["id"],
                 "links": item["links"],
             })
@@ -701,7 +709,8 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
             seen_ids = {s.get("wp_id") for s in existing_run_skels if isinstance(s, dict)}
             for c in created:
                 if c["wp_id"] not in seen_ids:
-                    existing_run_skels.append({"key": c["key"], "title": c["title"], "wp_id": c["wp_id"], "desk_item": c["desk_item"]})
+                    existing_run_skels.append({"key": c["key"], "title": c["title"], "wp_id": c["wp_id"], "desk_item": c["desk_item"],
+                                               "publish_blocked": c["publish_blocked"]})
             run["legal_skeletons"] = existing_run_skels
             _save(rt, run)
         after_raw = legal_raw
@@ -711,12 +720,13 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
             except WPError:
                 pass
         checked = legal_mod.legal_check({**facts, "legal": after_raw}, site_host=str(site.get("url") or ""))
-        warning = (
-            "Blocking go-live warning: created legal page skeleton(s) marked 'Needs your legal text' "
-            "(noindex,nofollow; publishing is blocked until your legal text is pasted and confirmed via "
-            "'My legal text is in' on the WPBrücke Review screen)."
-            if created else ""
-        )
+        warning = ""
+        if created and all(c["publish_blocked"] for c in created):
+            warning = ("Blocking go-live warning: created legal page skeleton(s) marked 'Needs your legal text' "
+                       "(noindex,nofollow; publishing is blocked until your legal text is pasted and confirmed via "
+                       "'My legal text is in' on the WPBrücke Review screen).")
+        elif created:
+            warning = f"Go-live warning: {legal_mod.NOT_HELD}"
         out: dict[str, Any] = {
             "ok": True,
             "site": site["id"],
@@ -724,6 +734,7 @@ def _legal_skeletons(rt: Runtime, args: dict, approved: bool) -> tuple[dict, str
             "skipped": skipped,
             "legal_check": checked,
             "blocking_warning": warning,
+            "legal_note": legal_mod.NO_ADVICE,
         }
         if run is not None:
             out["run"] = run["id"]

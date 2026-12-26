@@ -1,5 +1,6 @@
 """The WPBrücke page in node and in Chromium (WG5): Download connector, Install in WordPress, and the
-health and builder badges, against an SDK shim that has captureGatewayFileDownload and one that lacks it.
+health and builder badges, against an SDK shim that has captureGatewayFileDownload and one that lacks it;
+and the review desk on real desk items, served by desk_fakes.py.
 
 desktop_page_harness.mjs stands in for react, react/jsx-runtime and @hermes/plugin-sdk and mounts the
 real desktop/plugin.js. Each case prints one RESULT line with the checks a person would make on the
@@ -16,6 +17,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from desk_fakes import desk_server
 from wpb_fakes import mod
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,9 +28,15 @@ CASES = [
     "settings-current/with", "settings-ssh/with", "settings-fail/with", "fleet/with", "fleet/without",
     "one-site/without", "activity-closed/with", "activity-open/with",
     "plugin-settings-empty/with", "plugin-settings-sites/with", "plugin-settings-offline/with",
+    "desk-states/with", "desk-home/with", "desk-poll/with", "desk-changed/with", "build-poll/with",
+    "desk-older/with", "desk-discard/with", "draft-card/with", "remove-refused/with", "remove-retry/with",
+    "remove-by-hand/with", "build-switch/with", "desk-review/with", "desk-partial/with", "desk-notes/with",
+    "desk-back/with", "desk-profile/with", "desk-unknown/with", "desk-outage/with", "desk-blip/with",
+    "desk-elsewhere/with", "desk-past-date/with",
 ]
 SHOTS = {"connector-button.webp", "connector-cli.webp", "card-broken-elementor.webp", "activity-closed.webp",
-         "activity-open.webp"}
+         "activity-open.webp", "desk-asked-to-publish.webp", "desk-changed.webp", "desk-discard.webp",
+         "desk-not-confirmed.webp", "remove-revoke-failed.webp"}
 
 
 def node_or_skip() -> str:
@@ -51,8 +59,9 @@ def results(stdout: str) -> dict:
 def node_results(tmp_path_factory):
     node = node_or_skip()
     env = {**os.environ, "TMPDIR": str(tmp_path_factory.mktemp("wpb-page"))}
-    done = subprocess.run([node, str(HARNESS), "node", str(PLUGIN_JS), *CASES], capture_output=True, text=True,
-                          timeout=240, env=env)
+    with desk_server(tmp_path_factory.mktemp("wpb-desk")) as url:
+        done = subprocess.run([node, str(HARNESS), "node", str(PLUGIN_JS), *CASES], capture_output=True, text=True,
+                              timeout=240, env={**env, "WPB_DESK_URL": url})
     assert done.returncode == 0, done.stdout + done.stderr
     return results(done.stdout)
 
@@ -74,8 +83,9 @@ def test_page_in_chromium(tmp_path):
     out = Path(os.environ.get("WPB_EVIDENCE_DIR") or tmp_path / "shots")
     # TMPDIR stays the caller's: Chromium refuses a singleton socket path as long as pytest's tmp_path.
     env = {**os.environ, "WPB_CHROMIUM": chromium or ""}
-    done = subprocess.run([node, str(HARNESS), "chromium", str(PLUGIN_JS), str(out)], capture_output=True, text=True,
-                          timeout=300, env=env)
+    with desk_server(tmp_path) as url:
+        done = subprocess.run([node, str(HARNESS), "chromium", str(PLUGIN_JS), str(out)], capture_output=True,
+                              text=True, timeout=300, env={**env, "WPB_DESK_URL": url})
     assert done.returncode == 0, done.stdout + done.stderr
     got = results(done.stdout)
     assert set(got) == set(CASES), sorted(got)

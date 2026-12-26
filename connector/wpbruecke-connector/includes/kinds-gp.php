@@ -1547,8 +1547,13 @@ function wpbruecke_kind_gp_font_validate( $key, $value ) {
 		if ( ! preg_match( '/^(normal|bold|[1-9]00(\s+[1-9]00)?)$/', $weight ) ) {
 			return new WP_Error( 'wpbruecke_bad_font', sprintf( 'Invalid fontWeight "%s".', $weight ), array( 'status' => 400 ) );
 		}
+		$bytes = wpbruecke_gp_font_staged_bytes( $resolved );
+		if ( is_wp_error( $bytes ) ) {
+			return $bytes;
+		}
 		$clean_variants[] = array(
 			'file_ref'   => trim( $v['file_ref'] ),
+			'sha256'     => hash( 'sha256', $bytes ),
 			'fontFamily' => $name,
 			'fontStyle'  => $style,
 			'fontWeight' => $weight,
@@ -1567,6 +1572,24 @@ function wpbruecke_kind_gp_font_validate( $key, $value ) {
 			'variants' => $clean_variants,
 		),
 	);
+}
+
+/**
+ * Read a staged font file.
+ *
+ * @param string $path Resolved path.
+ * @return string|WP_Error
+ */
+function wpbruecke_gp_font_staged_bytes( $path ) {
+	$fs = wpbruecke_staged_fonts_filesystem();
+	if ( ! $fs ) {
+		return new WP_Error( 'wpbruecke_fs_unavailable', __( 'WP_Filesystem unavailable.', 'wpbruecke-connector' ) );
+	}
+	$raw = $fs->get_contents( $path );
+	if ( ! is_string( $raw ) || '' === $raw ) {
+		return new WP_Error( 'wpbruecke_font_read_failed', __( 'Unable to read staged font file.', 'wpbruecke-connector' ) );
+	}
+	return $raw;
 }
 
 /**
@@ -1644,17 +1667,13 @@ function wpbruecke_kind_gp_font_describe( $op ) {
  * @param string $slug        Font slug.
  * @return array|WP_Error {file, url, type}
  */
-function wpbruecke_gp_font_install_staged_file( $staged_path, $slug ) {
+function wpbruecke_gp_font_install_staged_file( $staged_path, $slug, $raw ) {
 	if ( ! function_exists( 'wp_handle_sideload' ) ) {
 		require_once ABSPATH . 'wp-admin/includes/file.php';
 	}
 	$fs = wpbruecke_staged_fonts_filesystem();
 	if ( ! $fs ) {
 		return new WP_Error( 'wpbruecke_fs_unavailable', __( 'WP_Filesystem unavailable.', 'wpbruecke-connector' ) );
-	}
-	$raw = $fs->get_contents( $staged_path );
-	if ( ! is_string( $raw ) || '' === $raw ) {
-		return new WP_Error( 'wpbruecke_font_read_failed', __( 'Unable to read staged font file.', 'wpbruecke-connector' ) );
 	}
 	$file_name = sanitize_file_name( wp_basename( $staged_path ) );
 	$ext       = strtolower( pathinfo( $file_name, PATHINFO_EXTENSION ) );
@@ -1765,12 +1784,22 @@ function wpbruecke_kind_gp_font_apply( $op ) {
 	$action   = $existing ? 'update' : 'create';
 	$font_id  = $existing ? (int) $existing->ID : 0;
 
-	foreach ( (array) $val['variants'] as $variant ) {
+	// Anyone who may stage can upload the same file name again, so every file is checked before one is installed.
+	$files = array();
+	foreach ( (array) $val['variants'] as $i => $variant ) {
 		$staged_path = wpbruecke_staged_font_resolve_ref( $variant['file_ref'] );
-		if ( is_wp_error( $staged_path ) ) {
-			return $staged_path;
+		$bytes       = is_wp_error( $staged_path ) ? $staged_path : wpbruecke_gp_font_staged_bytes( $staged_path );
+		if ( is_wp_error( $bytes ) ) {
+			return $bytes;
 		}
-		$uploaded = wpbruecke_gp_font_install_staged_file( $staged_path, $slug );
+		if ( ! isset( $variant['sha256'] ) || ! hash_equals( (string) $variant['sha256'], hash( 'sha256', $bytes ) ) ) {
+			/* translators: %s: file name */
+			return new WP_Error( 'wpbruecke_font_changed', sprintf( __( 'The font file %s changed after this line was staged, so nothing was installed. Stage the font again.', 'wpbruecke-connector' ), wp_basename( $staged_path ) ) );
+		}
+		$files[ $i ] = array( $staged_path, $bytes );
+	}
+	foreach ( (array) $val['variants'] as $i => $variant ) {
+		$uploaded = wpbruecke_gp_font_install_staged_file( $files[ $i ][0], $slug, $files[ $i ][1] );
 		if ( is_wp_error( $uploaded ) ) {
 			return $uploaded;
 		}
@@ -1802,13 +1831,13 @@ function wpbruecke_kind_gp_font_apply( $op ) {
 				'preview'    => '',
 			)
 		);
-		update_post_meta( $font_id, 'gp_font_variants', $checked );
+		update_post_meta( $font_id, 'gp_font_variants', wp_slash( $checked ) );
 	}
 
 	if ( $font_id > 0 ) {
-		update_post_meta( $font_id, 'gp_font_display', isset( $val['display'] ) ? (string) $val['display'] : 'swap' );
-		update_post_meta( $font_id, 'gp_font_fallback', isset( $val['fallback'] ) ? (string) $val['fallback'] : '' );
-		update_post_meta( $font_id, 'gp_font_family_alias', isset( $val['alias'] ) ? (string) $val['alias'] : '' );
+		update_post_meta( $font_id, 'gp_font_display', wp_slash( isset( $val['display'] ) ? (string) $val['display'] : 'swap' ) );
+		update_post_meta( $font_id, 'gp_font_fallback', wp_slash( isset( $val['fallback'] ) ? (string) $val['fallback'] : '' ) );
+		update_post_meta( $font_id, 'gp_font_family_alias', wp_slash( isset( $val['alias'] ) ? (string) $val['alias'] : '' ) );
 		update_post_meta( $font_id, 'gp_font_source', 'custom' );
 	}
 
@@ -1851,10 +1880,10 @@ function wpbruecke_kind_gp_font_undo( $op, $snapshot ) {
 		}
 	} elseif ( ! empty( $before['id'] ) ) {
 		$fid = (int) $before['id'];
-		update_post_meta( $fid, 'gp_font_variants', isset( $before['variants'] ) && is_array( $before['variants'] ) ? $before['variants'] : array() );
-		update_post_meta( $fid, 'gp_font_display', isset( $before['display'] ) ? (string) $before['display'] : 'auto' );
-		update_post_meta( $fid, 'gp_font_fallback', isset( $before['fallback'] ) ? (string) $before['fallback'] : '' );
-		update_post_meta( $fid, 'gp_font_family_alias', isset( $before['alias'] ) ? (string) $before['alias'] : '' );
+		update_post_meta( $fid, 'gp_font_variants', wp_slash( isset( $before['variants'] ) && is_array( $before['variants'] ) ? $before['variants'] : array() ) );
+		update_post_meta( $fid, 'gp_font_display', wp_slash( isset( $before['display'] ) ? (string) $before['display'] : 'auto' ) );
+		update_post_meta( $fid, 'gp_font_fallback', wp_slash( isset( $before['fallback'] ) ? (string) $before['fallback'] : '' ) );
+		update_post_meta( $fid, 'gp_font_family_alias', wp_slash( isset( $before['alias'] ) ? (string) $before['alias'] : '' ) );
 	}
 	if ( class_exists( 'GeneratePress_Pro_Font_Library' ) && method_exists( 'GeneratePress_Pro_Font_Library', 'build_css_file' ) ) {
 		GeneratePress_Pro_Font_Library::build_css_file();
@@ -2048,7 +2077,14 @@ function wpbruecke_kind_gp_element_validate( $key, $value ) {
 		$no_script = preg_replace( '#<script\b[^>]*>.*?</script>#is', '', $raw_content );
 		$content   = wp_kses_post( is_string( $no_script ) ? $no_script : '' );
 	} else {
-		$content = $raw_content;
+		$content = wpbruecke_changeset_user_html( $raw_content );
+	}
+
+	if ( ! isset( $value['content'] ) ) {
+		$live = wpbruecke_kind_gp_element_read_live( $slug );
+		if ( ! empty( $live['content'] ) && $live['element_type'] !== $el_type ) {
+			return new WP_Error( 'wpbruecke_bad_element', sprintf( 'This Element is of type "%s" now. Send its content too when the type changes, or an empty content to remove it.', $live['element_type'] ), array( 'status' => 400 ) );
+		}
 	}
 
 	$display_rules = wpbruecke_gp_element_sanitize_rules( isset( $value['display_rules'] ) ? $value['display_rules'] : array() );
@@ -2141,17 +2177,21 @@ function wpbruecke_kind_gp_element_validate( $key, $value ) {
 		$clean_meta['_generate_block_type'] = 'hook';
 	}
 
+	$clean = array(
+		'title'         => $title,
+		'element_type'  => $el_type,
+		'content'       => $content,
+		'display_rules' => $display_rules,
+		'exclude_rules' => $exclude_rules,
+		'user_rules'    => $user_rules,
+		'meta'          => $clean_meta,
+	);
+	if ( ! isset( $value['content'] ) ) {
+		unset( $clean['content'] ); // Left out: the live content stays.
+	}
 	return array(
 		'key'   => $slug,
-		'value' => array(
-			'title'         => $title,
-			'element_type'  => $el_type,
-			'content'       => $content,
-			'display_rules' => $display_rules,
-			'exclude_rules' => $exclude_rules,
-			'user_rules'    => $user_rules,
-			'meta'          => $clean_meta,
-		),
+		'value' => $clean,
 	);
 }
 
@@ -2263,14 +2303,15 @@ function wpbruecke_kind_gp_element_apply( $op ) {
 	$existing = wpbruecke_gp_find_element_post( $slug );
 	$action   = $existing ? 'update' : 'create';
 
-	$post_content = 'block' === $el_type ? (string) $val['content'] : '';
-	$post_args    = array(
-		'post_type'    => 'gp_elements',
-		'post_title'   => (string) $val['title'],
-		'post_name'    => $slug,
-		'post_status'  => 'publish',
-		'post_content' => wp_slash( $post_content ),
+	$post_args = array(
+		'post_type'   => 'gp_elements',
+		'post_title'  => wp_slash( (string) $val['title'] ),
+		'post_name'   => $slug,
+		'post_status' => 'publish',
 	);
+	if ( isset( $val['content'] ) ) {
+		$post_args['post_content'] = 'block' === $el_type ? wp_slash( (string) $val['content'] ) : '';
+	}
 	if ( $existing ) {
 		$post_args['ID'] = $existing->ID;
 		$post_id         = wp_update_post( $post_args, true );
@@ -2283,14 +2324,14 @@ function wpbruecke_kind_gp_element_apply( $op ) {
 	$post_id = (int) $post_id;
 
 	update_post_meta( $post_id, '_generate_element_type', $el_type );
-	update_post_meta( $post_id, '_generate_element_display_conditions', isset( $val['display_rules'] ) ? $val['display_rules'] : array() );
-	update_post_meta( $post_id, '_generate_element_exclude_conditions', isset( $val['exclude_rules'] ) ? $val['exclude_rules'] : array() );
-	update_post_meta( $post_id, '_generate_element_user_conditions', isset( $val['user_rules'] ) ? $val['user_rules'] : array() );
+	update_post_meta( $post_id, '_generate_element_display_conditions', wp_slash( isset( $val['display_rules'] ) ? $val['display_rules'] : array() ) );
+	update_post_meta( $post_id, '_generate_element_exclude_conditions', wp_slash( isset( $val['exclude_rules'] ) ? $val['exclude_rules'] : array() ) );
+	update_post_meta( $post_id, '_generate_element_user_conditions', wp_slash( isset( $val['user_rules'] ) ? $val['user_rules'] : array() ) );
 
-	if ( 'hook' === $el_type ) {
+	if ( 'hook' === $el_type && isset( $val['content'] ) ) {
 		$no_script = preg_replace( '#<script\b[^>]*>.*?</script>#is', '', (string) $val['content'] );
-		update_post_meta( $post_id, '_generate_element_content', wp_kses_post( is_string( $no_script ) ? $no_script : '' ) );
-	} else {
+		update_post_meta( $post_id, '_generate_element_content', wp_slash( wp_kses_post( is_string( $no_script ) ? $no_script : '' ) ) );
+	} elseif ( 'hook' !== $el_type ) {
 		delete_post_meta( $post_id, '_generate_element_content' );
 	}
 
@@ -2307,7 +2348,7 @@ function wpbruecke_kind_gp_element_apply( $op ) {
 	$meta = isset( $val['meta'] ) && is_array( $val['meta'] ) ? $val['meta'] : array();
 	foreach ( $allowed_keys as $mk ) {
 		if ( array_key_exists( $mk, $meta ) && '' !== $meta[ $mk ] && false !== $meta[ $mk ] ) {
-			update_post_meta( $post_id, $mk, $meta[ $mk ] );
+			update_post_meta( $post_id, $mk, wp_slash( $meta[ $mk ] ) );
 		} elseif ( array_key_exists( $mk, $meta ) ) {
 			delete_post_meta( $post_id, $mk );
 		}
@@ -2338,17 +2379,17 @@ function wpbruecke_kind_gp_element_undo( $op, $snapshot ) {
 		wp_update_post(
 			array(
 				'ID'           => $pid,
-				'post_title'   => isset( $before['title'] ) ? (string) $before['title'] : '',
+				'post_title'   => wp_slash( isset( $before['title'] ) ? (string) $before['title'] : '' ),
 				'post_status'  => isset( $before['status'] ) ? (string) $before['status'] : 'publish',
 				'post_content' => 'block' === $el_type ? wp_slash( (string) $before['content'] ) : '',
 			)
 		);
 		update_post_meta( $pid, '_generate_element_type', $el_type );
-		update_post_meta( $pid, '_generate_element_display_conditions', isset( $before['display_rules'] ) ? $before['display_rules'] : array() );
-		update_post_meta( $pid, '_generate_element_exclude_conditions', isset( $before['exclude_rules'] ) ? $before['exclude_rules'] : array() );
-		update_post_meta( $pid, '_generate_element_user_conditions', isset( $before['user_rules'] ) ? $before['user_rules'] : array() );
+		update_post_meta( $pid, '_generate_element_display_conditions', wp_slash( isset( $before['display_rules'] ) ? $before['display_rules'] : array() ) );
+		update_post_meta( $pid, '_generate_element_exclude_conditions', wp_slash( isset( $before['exclude_rules'] ) ? $before['exclude_rules'] : array() ) );
+		update_post_meta( $pid, '_generate_element_user_conditions', wp_slash( isset( $before['user_rules'] ) ? $before['user_rules'] : array() ) );
 		if ( 'hook' === $el_type ) {
-			update_post_meta( $pid, '_generate_element_content', (string) $before['content'] );
+			update_post_meta( $pid, '_generate_element_content', wp_slash( (string) $before['content'] ) );
 		}
 		delete_post_meta( $pid, '_generate_hook_execute_php' );
 		$all_keys = array_keys(
@@ -2361,7 +2402,7 @@ function wpbruecke_kind_gp_element_undo( $op, $snapshot ) {
 		$bmeta = isset( $before['meta'] ) && is_array( $before['meta'] ) ? $before['meta'] : array();
 		foreach ( $all_keys as $mk ) {
 			if ( array_key_exists( $mk, $bmeta ) ) {
-				update_post_meta( $pid, $mk, $bmeta[ $mk ] );
+				update_post_meta( $pid, $mk, wp_slash( $bmeta[ $mk ] ) );
 			} else {
 				delete_post_meta( $pid, $mk );
 			}
@@ -2672,7 +2713,7 @@ function wpbruecke_kind_gb_style_apply( $op ) {
 
 	$args = array(
 		'post_type'   => 'gblocks_styles',
-		'post_title'  => (string) $val['title'],
+		'post_title'  => wp_slash( (string) $val['title'] ),
 		'post_status' => 'publish',
 		'menu_order'  => (int) $val['menu_order'],
 	);
@@ -2686,12 +2727,12 @@ function wpbruecke_kind_gb_style_apply( $op ) {
 		return is_wp_error( $post_id ) ? $post_id : new WP_Error( 'wpbruecke_style_save_failed', 'Failed to save Global Style.' );
 	}
 	$post_id = (int) $post_id;
-	update_post_meta( $post_id, 'gb_style_selector', $selector );
-	update_post_meta( $post_id, 'gb_style_data', $val['gb_style_data'] );
-	update_post_meta( $post_id, 'gb_style_css', $val['gb_style_css'] );
-	update_post_meta( $post_id, 'gb_style_category', $val['category'] );
-	update_post_meta( $post_id, 'gb_style_targets', $val['gb_style_targets'] );
-	update_post_meta( $post_id, 'gb_style_targets_css', $val['gb_style_targets_css'] );
+	update_post_meta( $post_id, 'gb_style_selector', wp_slash( $selector ) );
+	update_post_meta( $post_id, 'gb_style_data', wp_slash( $val['gb_style_data'] ) );
+	update_post_meta( $post_id, 'gb_style_css', wp_slash( $val['gb_style_css'] ) );
+	update_post_meta( $post_id, 'gb_style_category', wp_slash( $val['category'] ) );
+	update_post_meta( $post_id, 'gb_style_targets', wp_slash( $val['gb_style_targets'] ) );
+	update_post_meta( $post_id, 'gb_style_targets_css', wp_slash( $val['gb_style_targets_css'] ) );
 	wpbruecke_gb_rebuild_styles_cache();
 
 	return array(
@@ -2718,17 +2759,17 @@ function wpbruecke_kind_gb_style_undo( $op, $snapshot ) {
 		wp_update_post(
 			array(
 				'ID'          => $pid,
-				'post_title'  => isset( $before['title'] ) ? (string) $before['title'] : $selector,
+				'post_title'  => wp_slash( isset( $before['title'] ) ? (string) $before['title'] : $selector ),
 				'post_status' => isset( $before['status'] ) ? (string) $before['status'] : 'publish',
 				'menu_order'  => isset( $before['menu_order'] ) ? (int) $before['menu_order'] : 0,
 			)
 		);
-		update_post_meta( $pid, 'gb_style_selector', $selector );
-		update_post_meta( $pid, 'gb_style_data', isset( $before['gb_style_data'] ) ? $before['gb_style_data'] : array() );
-		update_post_meta( $pid, 'gb_style_css', isset( $before['gb_style_css'] ) ? (string) $before['gb_style_css'] : '' );
-		update_post_meta( $pid, 'gb_style_category', isset( $before['category'] ) ? (string) $before['category'] : '' );
-		update_post_meta( $pid, 'gb_style_targets', isset( $before['gb_style_targets'] ) ? $before['gb_style_targets'] : array() );
-		update_post_meta( $pid, 'gb_style_targets_css', isset( $before['gb_style_targets_css'] ) ? (string) $before['gb_style_targets_css'] : '' );
+		update_post_meta( $pid, 'gb_style_selector', wp_slash( $selector ) );
+		update_post_meta( $pid, 'gb_style_data', wp_slash( isset( $before['gb_style_data'] ) ? $before['gb_style_data'] : array() ) );
+		update_post_meta( $pid, 'gb_style_css', wp_slash( isset( $before['gb_style_css'] ) ? (string) $before['gb_style_css'] : '' ) );
+		update_post_meta( $pid, 'gb_style_category', wp_slash( isset( $before['category'] ) ? (string) $before['category'] : '' ) );
+		update_post_meta( $pid, 'gb_style_targets', wp_slash( isset( $before['gb_style_targets'] ) ? $before['gb_style_targets'] : array() ) );
+		update_post_meta( $pid, 'gb_style_targets_css', wp_slash( isset( $before['gb_style_targets_css'] ) ? (string) $before['gb_style_targets_css'] : '' ) );
 	}
 	wpbruecke_gb_rebuild_styles_cache();
 	return array(
@@ -3173,7 +3214,7 @@ function wpbruecke_kind_gb_condition_apply( $op ) {
 
 	$args = array(
 		'post_type'   => 'gblocks_condition',
-		'post_title'  => (string) $val['title'],
+		'post_title'  => wp_slash( (string) $val['title'] ),
 		'post_name'   => $slug,
 		'post_status' => 'publish',
 	);
@@ -3186,7 +3227,7 @@ function wpbruecke_kind_gb_condition_apply( $op ) {
 	if ( is_wp_error( $post_id ) || ! $post_id ) {
 		return is_wp_error( $post_id ) ? $post_id : new WP_Error( 'wpbruecke_condition_save_failed', 'Failed to save Condition.' );
 	}
-	update_post_meta( (int) $post_id, '_gb_conditions', $val['conditions'] );
+	update_post_meta( (int) $post_id, '_gb_conditions', wp_slash( $val['conditions'] ) );
 	return array(
 		'action'     => $action,
 		'created_id' => 'create' === $action ? (int) $post_id : null,
@@ -3210,11 +3251,11 @@ function wpbruecke_kind_gb_condition_undo( $op, $snapshot ) {
 		wp_update_post(
 			array(
 				'ID'          => (int) $before['id'],
-				'post_title'  => isset( $before['title'] ) ? (string) $before['title'] : '',
+				'post_title'  => wp_slash( isset( $before['title'] ) ? (string) $before['title'] : '' ),
 				'post_status' => isset( $before['status'] ) ? (string) $before['status'] : 'publish',
 			)
 		);
-		update_post_meta( (int) $before['id'], '_gb_conditions', isset( $before['conditions'] ) ? $before['conditions'] : array() );
+		update_post_meta( (int) $before['id'], '_gb_conditions', wp_slash( isset( $before['conditions'] ) ? $before['conditions'] : array() ) );
 	}
 	return array(
 		'read_back' => wpbruecke_kind_gb_condition_read_live( $slug ),
@@ -3355,14 +3396,18 @@ function wpbruecke_kind_gb_overlay_validate( $key, $value ) {
 		return new WP_Error( 'wpbruecke_bad_overlay', 'PHP tags are not allowed in overlay content.', array( 'status' => 400 ) );
 	}
 
+	$clean = array(
+		'title'   => $title,
+		'type'    => $otype,
+		'content' => wpbruecke_changeset_user_html( $content ),
+		'meta'    => $clean_meta,
+	);
+	if ( ! isset( $value['content'] ) ) {
+		unset( $clean['content'] ); // Left out: the live content stays.
+	}
 	return array(
 		'key'   => $slug,
-		'value' => array(
-			'title'   => $title,
-			'type'    => $otype,
-			'content' => $content,
-			'meta'    => $clean_meta,
-		),
+		'value' => $clean,
 	);
 }
 
@@ -3433,12 +3478,14 @@ function wpbruecke_kind_gb_overlay_apply( $op ) {
 	$action   = $existing ? 'update' : 'create';
 
 	$args = array(
-		'post_type'    => 'gblocks_overlay',
-		'post_title'   => (string) $val['title'],
-		'post_name'    => $slug,
-		'post_status'  => 'publish',
-		'post_content' => wp_slash( (string) $val['content'] ),
+		'post_type'   => 'gblocks_overlay',
+		'post_title'  => wp_slash( (string) $val['title'] ),
+		'post_name'   => $slug,
+		'post_status' => 'publish',
 	);
+	if ( isset( $val['content'] ) ) {
+		$args['post_content'] = wp_slash( (string) $val['content'] );
+	}
 	if ( $existing ) {
 		$args['ID'] = $existing->ID;
 		$post_id    = wp_update_post( $args, true );
@@ -3449,7 +3496,7 @@ function wpbruecke_kind_gb_overlay_apply( $op ) {
 		return is_wp_error( $post_id ) ? $post_id : new WP_Error( 'wpbruecke_overlay_save_failed', 'Failed to save Overlay.' );
 	}
 	foreach ( (array) $val['meta'] as $mk => $mv ) {
-		update_post_meta( (int) $post_id, $mk, $mv );
+		update_post_meta( (int) $post_id, $mk, wp_slash( $mv ) );
 	}
 	if ( function_exists( 'generateblocks_pro_clear_overlay_cache' ) ) {
 		generateblocks_pro_clear_overlay_cache();
@@ -3480,7 +3527,7 @@ function wpbruecke_kind_gb_overlay_undo( $op, $snapshot ) {
 		wp_update_post(
 			array(
 				'ID'           => $pid,
-				'post_title'   => isset( $before['title'] ) ? (string) $before['title'] : '',
+				'post_title'   => wp_slash( isset( $before['title'] ) ? (string) $before['title'] : '' ),
 				'post_status'  => isset( $before['status'] ) ? (string) $before['status'] : 'publish',
 				'post_content' => wp_slash( isset( $before['content'] ) ? (string) $before['content'] : '' ),
 			)
@@ -3488,7 +3535,7 @@ function wpbruecke_kind_gb_overlay_undo( $op, $snapshot ) {
 		$bmeta = isset( $before['meta'] ) && is_array( $before['meta'] ) ? $before['meta'] : array();
 		foreach ( array_keys( wpbruecke_gb_overlay_meta_schema() ) as $mk ) {
 			if ( array_key_exists( $mk, $bmeta ) ) {
-				update_post_meta( $pid, $mk, $bmeta[ $mk ] );
+				update_post_meta( $pid, $mk, wp_slash( $bmeta[ $mk ] ) );
 			} else {
 				delete_post_meta( $pid, $mk );
 			}

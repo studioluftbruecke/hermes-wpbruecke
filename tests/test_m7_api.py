@@ -79,11 +79,12 @@ def test_review_changes_and_listing(tmp_path):
     api = mod("api")
     fake, rt = make(tmp_path)
     a, b = item(rt, fake), item(rt, fake, kind="staged_edit")
-    assert api.desk_review(rt, a["id"])[1]["item"]["state"] == "reviewed"
+    shown = {"version": api.desk_item(rt, a["id"])[1]["version"]}
+    assert api.desk_review(rt, a["id"], shown)[1]["item"]["state"] == "reviewed"
     s, body = api.desk_changes(rt, b["id"], {"note": "shorter"})
     assert s == 200 and body["item"]["state"] == "changes_requested"
     assert f"@wp:s/{b['wp_id']}" in body["draft_text"] and "shorter" in body["draft_text"]
-    assert api.desk_review(rt, a["id"])[0] == 409
+    assert api.desk_review(rt, a["id"], shown)[1]["error"] == "refused"
     listed = api.desk_list(rt, kind="staged")[1]
     assert [i["id"] for i in listed["items"]] == [b["id"]] and listed["items"][0]["proof_verdict"] == "not_proven"
 

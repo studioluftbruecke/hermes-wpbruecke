@@ -410,3 +410,12 @@ def test_connector_kinds_gp_php_invariants():
     assert "/changeset/files" in changeset_php
     assert "WP_Filesystem" in changeset_php
     assert "wpbruecke_staged_font_cleanup_for_op" in changeset_php
+
+
+def test_content_left_out_of_an_element_stays_left_out():
+    """The connector keeps the live content of a line without ``content`` and removes it for an empty one."""
+    k = mod("packs.generatepress.kinds")
+    for op in (k.gp_element_op, k.gb_overlay_op):
+        assert "content" not in op("hero", "Hero")["value"]
+        assert op("hero", "Hero", content="")["value"]["content"] == ""
+        assert op("hero", "Hero", content="<p>x</p>")["value"]["content"] == "<p>x</p>"

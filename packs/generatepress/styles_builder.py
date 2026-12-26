@@ -2,12 +2,13 @@
 
 ``styles-builder.js`` is GPL-2.0-or-later and is NEVER vendored inside this MIT plugin. Instead,
 ``ensure_styles_builder()`` downloads the official GenerateBlocks release zip from wordpress.org,
-extracts only ``generateblocks/dist/styles-builder.js`` into the plugin data cache, and verifies its
+extracts only ``generateblocks/dist/styles-builder.js`` into the caller's ``cache_dir`` (the plugin's
+data folder, ``cache/``), and verifies its
 SHA-256 against the pinned table ``PINNED_SHAS`` (RS40). Unpinned GenerateBlocks versions raise
 ``UnpinnedVersionError`` so blocks with ``styles`` are refused by name while unstyled blocks still write.
 
 Execution uses a persistent Node worker (fast, ~35 ms startup, ~2 ms/call) with an automatic
-CDP-Chromium ``about:blank`` fallback when ``node`` is unavailable (RS53).
+CDP-Chromium ``about:blank`` fallback when ``node`` is unavailable or does not run here (RS53).
 """
 from __future__ import annotations
 
@@ -15,8 +16,10 @@ import atexit
 import hashlib
 import io
 import json
+import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -33,6 +36,7 @@ PINNED_SHAS: dict[str, str] = {
 DEFAULT_VERSION = "2.5.2"
 WPORG_ZIP_TEMPLATE = "https://downloads.wordpress.org/plugin/generateblocks.{version}.zip"
 MAX_ZIP_BYTES = 25 * 1024 * 1024
+ANSWER_S = 30.0  # one page's styles take well under a second
 _ENV_LOCAL_PATH = "WPBRUECKE_GB_STYLES_BUILDER"
 
 
@@ -40,8 +44,15 @@ class UnpinnedVersionError(ValueError):
     code = "unpinned_gb_version"
 
 
-class StylesBuilderError(RuntimeError):
+class StylesBuilderError(ValueError):  # a build answers with its message
     code = "styles_builder_error"
+
+
+class NodeUnusable(StylesBuilderError):
+    """This ``node`` does not run the file here, so Chromium takes over."""
+
+
+NODE_PROBLEMS: dict[str, str] = {}  # node's path -> why Chromium took over, for the doctor
 
 
 def is_pinned(version: str) -> bool:
@@ -61,13 +72,6 @@ def pinned_sha(version: str) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _default_cache_dir() -> Path:
-    env_dir = os.environ.get("WPBRUECKE_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME")
-    if env_dir:
-        return Path(env_dir) / "wpbruecke" / "styles-builder"
-    return Path.home() / ".cache" / "wpbruecke" / "styles-builder"
 
 
 def _fetch_zip_bytes(url: str) -> bytes:
@@ -98,7 +102,9 @@ def ensure_styles_builder(
     """Return local path to SHA-256-verified ``styles-builder.js`` for ``version``."""
     ver = str(version or DEFAULT_VERSION).strip()
     want_sha = pinned_sha(ver)
-    cdir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
+    if cache_dir is None:
+        raise StylesBuilderError("no folder given to keep styles-builder.js in")
+    cdir = Path(cache_dir)
     target = cdir / f"generateblocks-{ver}-styles-builder.js"
 
     if target.is_file():
@@ -182,7 +188,7 @@ _NODE_WORKER_JS = _SHIM_JS + r"""
 const fs = require('fs');
 const vm = require('vm');
 const readline = require('readline');
-const bundlePath = process.env.WPB_SB_BUNDLE || process.argv[1];
+const bundlePath = process.argv[1];
 const code = fs.readFileSync(bundlePath, 'utf8');
 const fakeEl = () => ({
   style: {}, setAttribute: () => {}, getAttribute: () => null,
@@ -240,61 +246,98 @@ class _NodeWorker:
     def _start(self) -> subprocess.Popen:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        env = {**os.environ, "WPB_SB_BUNDLE": str(self.bundle_path)}
-        self._proc = subprocess.Popen(
-            [self.node_bin, "-e", _NODE_WORKER_JS, str(self.bundle_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            env=env,
-        )
+        # The bundle is someone else's code: like Chromium, it gets none of the gateway's variables.
+        from ...proof.runner import child_env
+        env = child_env(str(self.bundle_path.parent))
+        try:
+            self._proc = subprocess.Popen(
+                [self.node_bin, "-e", _NODE_WORKER_JS, str(self.bundle_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                start_new_session=True,  # `node` may be a script that starts the real one: both end together
+            )
+        except OSError as exc:
+            raise NodeUnusable(f"{self.node_bin} does not start ({exc.strerror})") from None
         return self._proc
+
+    def _ask(self, proc: subprocess.Popen, payload: str) -> tuple[str, bool]:
+        """One request line, one answer line; a helper that takes longer than ANSWER_S is killed (True)."""
+        assert proc.stdin is not None and proc.stdout is not None
+        late = threading.Event()
+
+        def stop() -> None:
+            late.set()
+            _kill_group(proc)
+        timer = threading.Timer(ANSWER_S, stop)
+        timer.daemon = True
+        timer.start()
+        try:
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+            return proc.stdout.readline(), late.is_set()
+        except OSError:
+            if late.is_set():
+                return "", True
+            raise
+        finally:
+            timer.cancel()
 
     def compile_many(self, items: list[tuple[str, dict]]) -> list[str]:
         with self._lock:
             proc = self._start()
-            assert proc.stdin is not None and proc.stdout is not None
             payload = json.dumps({"items": items}, separators=(",", ":"), ensure_ascii=False)
             try:
-                proc.stdin.write(payload + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-            except OSError:
+                line, late = self._ask(proc, payload)
+            except OSError:  # an earlier helper that ended meanwhile
                 self.close()
-                proc = self._start()
-                assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(payload + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-            if not line:
-                err = proc.stderr.read() if proc.stderr else ""
+                try:
+                    line, late = self._ask(self._start(), payload)
+                except OSError:
+                    line, late = "", False
+            if late:
                 self.close()
-                raise StylesBuilderError(f"Node styles-builder worker exited unexpectedly: {err[:300]}")
-            resp = json.loads(line)
+                raise StylesBuilderError(f"the styles builder did not answer within {ANSWER_S:.0f} s and was stopped")
+            try:
+                resp = json.loads(line)
+            except ValueError:
+                said = " ".join((self.close() or line).split())[:200]
+                raise NodeUnusable(f"{self.node_bin} ended or answered without running the styles builder"
+                                   f"{f' ({said})' if said else ''}. WPBrücke starts it "
+                                   "without Hermes' own variables") from None
             if not resp.get("ok"):
                 raise StylesBuilderError(f"styles-builder getCss failed: {resp.get('error')}")
             return list(resp["results"])
 
-    def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is not None:
+    def close(self) -> str:
+        """End the helper and everything it started; what it wrote to stderr."""
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return ""
+        _kill_group(proc)
+        err = ""
+        try:
+            err = proc.communicate(timeout=2)[1] or ""
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
             try:
-                if proc.stdin:
-                    proc.stdin.close()
+                pipe.close()
             except OSError:
                 pass
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        return err
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:  # ended already
+        pass
 
 
 _WORKERS_LOCK = threading.Lock()
@@ -402,7 +445,17 @@ def compile_many(
     if mode == "cdp":
         return _compile_via_cdp(bundle, items, chromium_override=chromium_override)
     if node_bin:
-        return _compile_via_node(bundle, items, node_bin)
+        try:
+            out = _compile_via_node(bundle, items, node_bin)
+            NODE_PROBLEMS.pop(node_bin, None)
+            return out
+        except NodeUnusable as exc:
+            NODE_PROBLEMS[node_bin] = problem = str(exc)
+            logging.getLogger(__name__).warning("wpbruecke: %s. Chromium runs it instead", problem)
+        try:
+            return _compile_via_cdp(bundle, items, chromium_override=chromium_override)
+        except Exception as exc:
+            raise StylesBuilderError(f"{problem}. Chromium could not run it either: {exc}") from None
     return _compile_via_cdp(bundle, items, chromium_override=chromium_override)
 
 

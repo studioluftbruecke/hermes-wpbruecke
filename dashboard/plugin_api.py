@@ -16,6 +16,7 @@ import importlib.util
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,7 +24,9 @@ from fastapi import APIRouter, Body, Query
 from fastapi.responses import JSONResponse
 
 PLUGIN = "wpbruecke"
-_PACKAGE = "hermes_wpbruecke_dashboard"
+# Unique per import of this file: Hermes imports it again after an update, and only a new name loads the
+# new package while requests still running in the old one keep theirs.
+_PACKAGE = f"hermes_wpbruecke_dashboard_{uuid.uuid4().hex[:8]}"
 _HOST_PROCESS_ENV = "HERMES_PLUGIN_HOST_PROCESS"  # set by Hermes in a plugin host process
 _PREFIX = PLUGIN.upper() + "_"
 
@@ -214,8 +217,8 @@ def site_compare(site_id: str) -> JSONResponse:
 
 
 @router.get("/desk")
-def desk(site: str = Query(""), kind: str = Query("")) -> JSONResponse:
-    return _reply(_api().desk_list(_rt(), site, kind))
+def desk(site: str = Query(""), kind: str = Query(""), older: bool = Query(False), post: str = Query("")) -> JSONResponse:
+    return _reply(_api().desk_list(_rt(), site, kind, older, post))
 
 
 @router.get("/desk/{item_id}")
@@ -224,8 +227,8 @@ def desk_item(item_id: str) -> JSONResponse:
 
 
 @router.post("/desk/{item_id}/review")
-def desk_review(item_id: str) -> JSONResponse:
-    return _reply(_api().desk_review(_rt(), item_id))
+def desk_review(item_id: str, body: dict = Body(default={})) -> JSONResponse:
+    return _reply(_api().desk_review(_rt(), item_id, body))
 
 
 @router.post("/desk/{item_id}/changes")
@@ -233,9 +236,14 @@ def desk_changes(item_id: str, body: dict = Body(default={})) -> JSONResponse:
     return _reply(_api().desk_changes(_rt(), item_id, body))
 
 
+@router.post("/desk/{item_id}/discard")
+def desk_discard(item_id: str) -> JSONResponse:
+    return _reply(_api().desk_discard(_rt(), item_id))
+
+
 @router.post("/desk/{item_id}/publish")
-def desk_publish(item_id: str) -> JSONResponse:
-    return _reply(_api().desk_act(_rt(), item_id, "publish"))
+def desk_publish(item_id: str, body: dict = Body(default={})) -> JSONResponse:
+    return _reply(_api().desk_act(_rt(), item_id, "publish", body))
 
 
 @router.post("/desk/{item_id}/schedule")
@@ -244,8 +252,8 @@ def desk_schedule(item_id: str, body: dict = Body(default={})) -> JSONResponse:
 
 
 @router.post("/desk/{item_id}/apply")
-def desk_apply(item_id: str) -> JSONResponse:
-    return _reply(_api().desk_act(_rt(), item_id, "apply"))
+def desk_apply(item_id: str, body: dict = Body(default={})) -> JSONResponse:
+    return _reply(_api().desk_act(_rt(), item_id, "apply", body))
 
 
 @router.get("/desk/{item_id}/review-link")

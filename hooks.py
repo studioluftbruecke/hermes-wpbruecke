@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import threading
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Any, Callable, Optional
 
 from . import profile as profile_mod
 from . import redact as redact_mod
+from . import shelltext
 
 RULE_PREFIX = "plugin_rule:"
 RULE_NS = "wpbruecke:"
@@ -191,17 +193,20 @@ _CD_RE = re.compile(r"(?<![\w./-])(?:cd|pushd|popd)(?![\w./-])|OLDPWD")
 _MOVE_RE = re.compile(_CD_RE.pattern + r"|(?<![\w-])-C(?!\s*['\"]?[/~$])")
 _LEADING_CD_RE = re.compile(r"\s*cd\s+(\S+)\s*(?:&&|$)")
 _RUNS_ANYWAY_RE = re.compile(r"[;\n()]|\|\||(?<![&>])&(?![&>])")
-_HERMES_FLAGS = r"(?P<flags>(?:\s+--?\w[\w-]*(?:=\S+)?(?:\s+[^\s-]\S*)?)*)\s+"
+_PLUGIN_VERBS = ("disable|enable|install|remove|rm|uninstall|update|config|configure|settings|adopt|trust-update-url")
+_HERMES_FLAGS = r"(?P<flags>(?:\s+--?\w[\w-]*(?:=\S+)?(?:\s+[^\s-]\S*)?){0,30})\s+"
 _HERMES_READ_RE = re.compile(r"hermes" + _HERMES_FLAGS
                              + r"(?:config\s+(?:get|show|path|env-path)|plugins\s+(?:list|show))\b")
 _HERMES_CALL_RE = re.compile(r"(?:\bhermes(?![\w.-])|\bhermes_cli(?:\.main)?(?![\w.]))" + _HERMES_FLAGS
                              + r"(?:import\b|config\s+(?:set|unset|edit|migrate|reset)\b|"
-                             r"plugins\s+(?:disable|enable|install|remove|uninstall|update)\b(?P<plugin>[^|;&\n]*))")
+                             rf"plugins\s+(?:{_PLUGIN_VERBS})(?![\w-])(?P<plugin>(?:(?!(?<![\w.-])hermes(?:_cli(?:\.main)?)?\s)[^|;&\n])*))")
+_HERMES_MANY_FLAGS_RE = re.compile(r"\bhermes(?:_cli(?:\.main)?)?(?:\s+--?\w[\w-]*(?:=\S+)?(?:\s+[^\s-]\S*)?){31}")
 _PROFILE_FLAG_RE = re.compile(r"(?:-p|--profile)(?:\s+|=)([\w.-]+)")
 _PAGE_ROUTE_RE = re.compile(rf"/api/plugins/{PLUGIN_DIR}/"
                             r"(?:sites/[^/\s'\"]+/(confirm|revoke)|"
                             r"desk/[^/\s'\"]+/(publish|schedule|apply)|"
                             r"build/[^/\s'\"]+/(gate))(?![\w-])")
+_CONFIG_SET_RE = re.compile(r"\bconfig\s+(?:set|unset)\s+(?:--?[\w-]+\s+){0,5}['\"]?([\w.-]{1,120})['\"]?(?:\s+['\"]?(true|false|on|off)\b)?", re.I)
 _ENV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])((?:[A-Z0-9_]*_)?(?:KEY\d*|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD)=)"
     r"(\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s&\"'<>]+)"
@@ -209,13 +214,13 @@ _ENV_SECRET_RE = re.compile(
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
 _HINTS = (PLUGIN_DIR, PLUGIN_ROOT.name.lower(), "plugin-data", "hermes", *_SETTINGS_FILES, *_SETTINGS_KEYS)
-_KINDS = ("code", "data", "settings", "holder")
-_WHAT = {
-    "code": "runs a command that can change WPBrücke's own code",
-    "data": "runs a command that can change WPBrücke's site files or desk",
-    "settings": "runs a command that touches config.yaml, .env or WPBrücke's settings",
-    "hermes": "changes Hermes settings through the hermes command",
-    "holder": "runs a command that can change a folder that holds WPBrücke's settings, data or code",
+_PLACES = {
+    "code": "WPBrücke's own code",
+    "data": "WPBrücke's site files or desk",
+    "settings": "config.yaml, .env or WPBrücke's settings",
+    "holder": "a folder that holds WPBrücke's settings, data or code",
+}
+_ROUTES = {
     "confirm": "confirms a site's access level through WPBrücke's page route",
     "revoke": "revokes a site's access through WPBrücke's page route",
     "publish": "publishes a desk item through WPBrücke's page route",
@@ -352,19 +357,34 @@ class _Targets:
         self.holders = {str(parent) for s in self.files | self.data | self.code
                         for parent in Path(s).parents if str(parent) != "/"}
         self.roots = _code_roots(home)
+        self._root_names = {str(r) for r in self.roots}
+        self._data_marks = [f"{h}/{d}" for h in _spellings(home) for d in _DATA_FOLDERS]
+        self._above = tuple(self.holders)
+
+    def kinds(self, paths: set) -> set:
+        """What the spelled-out `paths` are; a folder that only holds a guarded place is not named here."""
+        low = [p.lower() for p in paths]
+        return {kind for kind, hit in (
+            ("code", any(p == r or p.startswith(r + "/") for p in paths for r in self._root_names)),
+            ("data", any(mark in p for p in low for mark in self._data_marks)),
+            ("settings", not self.files.isdisjoint(low))) if hit}
+
+    def leads_here(self, folder: str) -> bool:
+        """Can a name below `folder` be a guarded place, links left out?"""
+        low = folder.lower()
+        return low in ("/", "//") or low.endswith(self._above) or bool(self.kinds({folder}))
 
     def glob(self, pattern: str) -> set:
         kinds = (("settings", self.files), ("data", self.data), ("code", self.code), ("holder", self.holders))
         parts = pattern.split("/")
         return {kind for kind, spellings in kinds if any(_glob_hit(s.split("/"), parts) for s in spellings)}
 
-    def at(self, place: str, home: Path) -> set:
+    def at(self, place: str) -> set:
         if _GLOB_CHARS.intersection(place):
             return self.glob(os.path.normpath(place).lower())
-        path, spellings = Path(place), _spellings(Path(place))
-        return {kind for kind, hit in (
-            ("code", _is_plugin_code(path, home)), ("data", _is_plugin_data(path, home)),
-            ("settings", bool(spellings & self.files)), ("holder", bool(spellings & self.holders))) if hit}
+        path = Path(place)
+        return (self.kinds({str(path)} | _variants(path))
+                | ({"holder"} if _spellings(path) & self.holders else set()))
 
     def names(self) -> set:
         out = {Path(s).name for s in self.files | self.data | self.code | self.holders}
@@ -374,25 +394,90 @@ class _Targets:
         return out
 
 
+class _TooManyPlaces(Exception):
+    """More folders and names than one check may look at: the call asks."""
+
+
+class _Folders:
+    """Folders a text names, for reading its relative names in. A long text names many of both, so only
+    the folders from which a name can reach a guarded place count: the ones above it, and real folders
+    where the name crosses a link."""
+    MAX_LOOKUPS = 50_000
+
+    def __init__(self, folders: set, targets: _Targets) -> None:
+        self._folders, self._targets = folders, targets
+        self._by_climb: dict = {}
+        self._lookups = 0
+
+    def _after(self, climb: int) -> "tuple[list, list]":
+        if climb not in self._by_climb:
+            places = self._folders
+            for _ in range(climb):
+                places = {os.path.dirname(p) for p in places}
+            self._by_climb[climb] = ([p for p in places if self._targets.leads_here(p)],
+                                     [p for p in places if os.path.isdir(p)])
+        return self._by_climb[climb]
+
+    def above(self, word: str) -> "tuple[list, str]":
+        """The folders above a guarded place that `word` starts in after its leading `../`, and its rest."""
+        climb, rest = _climb(os.path.normpath(word))
+        return self._after(climb)[0], rest
+
+    def places(self, word: str) -> set:
+        above, rest = self.above(word)
+        out = {os.path.normpath(os.path.join(p, rest)) for p in above}
+        if self._folders and "data" in self._targets.kinds({"/" + rest}):
+            out.add("/" + rest)
+        for climb, tail in {_climb(os.path.normpath(word)), _climb(word)}:
+            for folder in self._after(climb)[1]:
+                self._lookups += 1
+                if self._lookups > self.MAX_LOOKUPS:
+                    raise _TooManyPlaces
+                if _crosses_link(folder, tail):
+                    out |= _variants(Path(os.path.join(folder, tail)))
+        return out
+
+
+def _climb(word: str) -> "tuple[int, str]":
+    parts = [p for p in word.split("/") if p not in ("", ".")]
+    up = next((i for i, p in enumerate(parts) if p != ".."), len(parts))
+    return up, "/".join(parts[up:])
+
+
+def _crosses_link(folder: str, tail: str) -> bool:
+    for part in tail.split("/"):
+        folder = os.path.join(folder, part)
+        try:
+            if stat.S_ISLNK(os.lstat(folder).st_mode):
+                return True
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def _glob_hit(name: list, pattern: list) -> bool:
     return len(name) == len(pattern) and all(fnmatch.fnmatchcase(n, p) for n, p in zip(name, pattern))
 
 
 def _named(text: str, home: Optional[Path], workdir: Any = None, session: Any = None, shell: bool = False
-           ) -> Optional[str]:
+           ) -> set:
+    """The kinds of guarded place (_PLACES) a command or code names."""
     if home is None:
         return _named_once(text, None, workdir, str(Path.home()))
-    found = {_named_once(text, Path(home), workdir, user_home, session, shell) for user_home in _user_homes(home)}
-    return next((kind for kind in _KINDS if kind in found), None)
+    homes = _user_homes(home)
+    if not any(sign in f"{text} {workdir} {session}" for sign in ("~", "HOME")):
+        homes = homes[:1]  # nothing here is read from a user's home
+    return set().union(*(_named_once(text, Path(home), workdir, user_home, session, shell) for user_home in homes))
 
 
 def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, session: Any = None,
-                shell: bool = False) -> Optional[str]:
+                shell: bool = False) -> set:
     flat = text.translate(_QUOTES)
     if home is None:
         low = flat.lower()
-        return ("code" if str(PLUGIN_ROOT).lower() in low else "data" if any(f in low for f in _DATA_FOLDERS)
-                else "settings" if any(n in low for n in _SETTINGS_FILES) else None)
+        return {kind for kind, hit in (
+            ("code", str(PLUGIN_ROOT).lower() in low), ("data", any(f in low for f in _DATA_FOLDERS)),
+            ("settings", any(n in low for n in _SETTINGS_FILES))) if hit}
     home = Path(home)
     targets = _Targets(home)
     readable = not shell or _names_readable(text, scripts=False)
@@ -401,7 +486,7 @@ def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, s
     found = _replaced_kinds(text, home, user_home, shell_start, targets) if shell else set()
     moves = bool(_MOVE_RE.search(text))
     if shell and not (workdir or moves or any(h in text.lower() for h in _HINTS)):
-        return next((kind for kind in _KINDS if kind in found), None)
+        return found
     written = _written_only(text) if shell else None
     if written is not None:
         text, flat = written, written.translate(_QUOTES)
@@ -410,7 +495,8 @@ def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, s
     plain = {w for w in words if not _GLOB_CHARS.intersection(w)}
     variants = {w: _variants(Path(w)) for w in plain if os.path.isabs(w)}
     named_folders = set().union(*variants.values())
-    folders = named_folders | (_variants(Path(start)) if start else set())
+    starts = _variants(Path(start)) if start else set()
+    below = _Folders(named_folders, targets)
     at_start = _spellings(Path(own)) if own else set()
     hints = (PLUGIN_DIR, PLUGIN_ROOT.name.lower())
 
@@ -427,9 +513,9 @@ def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, s
     for word in words:
         low = os.path.normpath(word).lower()
         if word not in plain:
-            bases = [""] if os.path.isabs(word) else folders
-            for base in bases:
-                found |= targets.glob(os.path.normpath(os.path.join(base, word)).lower())
+            above, rest = ([""], word) if os.path.isabs(word) else below.above(word)
+            for pattern in [os.path.join(b, rest) for b in above] + [os.path.join(s, word) for s in starts]:
+                found |= targets.glob(os.path.normpath(pattern).lower())
             if not start and not os.path.isabs(word):
                 tail = "*/" + low.replace("../", "")
                 found |= {"settings"} if any(fnmatch.fnmatchcase(f, tail) for f in targets.files) else set()
@@ -437,23 +523,22 @@ def _named_once(text: str, home: Optional[Path], workdir: Any, user_home: str, s
         if word in variants:
             path = Path(word)
             spellings = {v.lower() for v in variants[word]}
-            found.update(kind for kind, hit in (
-                ("code", _is_plugin_code(path, home)), ("data", _is_plugin_data(path, home)),
-                ("settings", bool(spellings & targets.files)), ("holder", holder(spellings))) if hit)
+            found |= targets.kinds({str(path)} | variants[word]) | ({"holder"} if holder(spellings) else set())
             continue
         first = low.split("/", 1)[0]
         if not (os.path.basename(low) in _SETTINGS_FILES or any(h in low for h in hints)
                 or first in ("plugin-data", "plugins") or set(low.split("/")) <= {".", ".."}):
             continue
-        places = [Path(os.path.join(folder, word)) for folder in folders]
+        places = below.places(word)
         tail = "/" + low.replace("../", "")
+        found |= targets.kinds(places)
+        for path in (Path(os.path.join(s, word)) for s in starts):
+            found |= targets.kinds({str(path)} | _variants(path))
         found.update(kind for kind, hit in (
-            ("code", any(_is_plugin_code(p, home) for p in places)),
-            ("data", any(_is_plugin_data(p, home) for p in places) or (not start and _relative_data(word))),
-            ("settings", any(_spellings(p) & targets.files for p in places)
-             or (not start and any(f.endswith(tail) for f in targets.files))),
-            ("holder", any(holder(_spellings(Path(os.path.join(f, word)))) for f in named_folders))) if hit)
-    return next((kind for kind in _KINDS if kind in found), None)
+            ("data", not start and _relative_data(word)),
+            ("settings", not start and any(f.endswith(tail) for f in targets.files)),
+            ("holder", any(holder({p.lower()}) for p in places))) if hit)
+    return found
 
 
 _REMOVERS = frozenset({"rm", "rmdir", "unlink", "shred"})
@@ -465,7 +550,7 @@ _XARGS_VALUED = frozenset({"-I", "-n", "-P", "-L", "-l", "-s", "-d", "-E", "-e",
 
 
 def _commands(command: str) -> Optional[list]:
-    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\\\n", " ").replace("\n", " ; ")
+    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\n", " ; ")
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -589,22 +674,25 @@ def _replaced_kinds(command: str, home: Path, user_home: str, start: str, target
     replaced, here = _replaced(command)
     named = {w for w in _words(_expand_vars(command.translate(_QUOTES), home, user_home), user_home)
              if os.path.isabs(w) and not _GLOB_CHARS.intersection(w)}
-    bases = [start] if start else sorted(named)
-    found = targets.at(start, home) if here and start else set()
+    below = _Folders(set().union(*(_variants(Path(b)) for b in ([start] if start else named))), targets)
+    found = targets.at(start) if here and start else set()
     for word, names in replaced:
         word = _expand(word, home, user_home)
-        for place in [word] if os.path.isabs(word) else [os.path.join(b, word) for b in bases]:
+        relative = not os.path.isabs(word)
+        if relative and names and not isinstance(names, _OnlyNamed):
+            found |= set().union(*(targets.at(p) for n in names for p in below.places(os.path.join(word, n))))
+        for place in below.places(word) if relative else [word]:
             place = os.path.normpath(place)
             if isinstance(names, _OnlyNamed):
                 guarded = targets.names()
                 if any(fnmatch.fnmatchcase(n, pattern) for n in guarded for pattern in names):
-                    found |= targets.at(place, home)
+                    found |= targets.at(place)
             elif names is None:
-                found |= targets.at(place, home)
+                found |= targets.at(place)
             elif os.path.isdir(place) or word.endswith("/"):
-                found |= set().union(*(targets.at(os.path.join(place, n), home) for n in names))
+                found |= set().union(*(targets.at(os.path.join(place, n)) for n in names))
             else:
-                found |= targets.at(place, home)
+                found |= targets.at(place)
     return found
 
 
@@ -613,7 +701,9 @@ def _names_settings_key(lowered: str, tool_name: str) -> bool:
             and (tool_name != "terminal" or any(name in lowered for name in _SETTINGS_FILES)))
 
 
-def _hermes_changes_here(lowered: str, home: Optional[Path]) -> bool:
+def _hermes_changes_here(lowered: str, home: Optional[Path]) -> list:
+    """The verbs of the `hermes` calls that change this profile's settings or this plugin."""
+    verbs = []
     here = profile_mod.current_name(home) if home is not None else ""
     for m in _HERMES_CALL_RE.finditer(lowered):
         prof = _PROFILE_FLAG_RE.search(m.group("flags"))
@@ -622,14 +712,62 @@ def _hermes_changes_here(lowered: str, home: Optional[Path]) -> bool:
         args = m.group("plugin")
         if args is not None:
             names = [a for a in args.split() if not a.startswith("-")]
-            if names and not any(PLUGIN_DIR in a for a in names):
+            if args.split()[:1] == ["--help"] or names and not any(PLUGIN_DIR in a for a in names):
                 continue
-        return True
-    return False
+        verbs.append(" ".join(lowered[m.end("flags"):m.end() if args is None else m.start("plugin")].split()))
+    return verbs + (["many flags"] if _HERMES_MANY_FLAGS_RE.search(lowered) else [])
+
+
+_HERMES_VALUED = frozenset({"-p", "--profile", "-m", "--model", "--provider", "--reasoning", "-t", "--toolsets", "-s", "--skills",
+                            "-r", "--resume", "-c", "--continue", "-z", "--oneshot", "--in", "--usage-file", "--cpu-profile"})
+_RUNNERS = _WRAPPERS | {"timeout", "stdbuf", "setsid", "ionice", "watch", "flock", "xargs", "parallel", "uv", "uvx", "poetry", "run",
+                        "eval", "tool"}
+
+
+def _hermes_unread(words: list, here: str) -> bool:
+    """Whether one command may change Hermes settings through a word that only the shell can read."""
+    unread = shelltext.UNREAD
+    words = [w.lower() for w in words]
+    if not any(unread in w or w in ("xargs", "parallel", "{}") for w in words) or ("--help" in words and "--" not in words):
+        return False
+    fed = {"xargs", "parallel"} & {w.rpartition("/")[2] for w in words}
+    if words[0] == "find" or fed:
+        words = [w.replace("{}", unread) for w in words]
+        start = next((i for i, w in enumerate(words) if w in _FIND_ACTIONS), -1)
+        words = words[start + 1:]
+    known, before, at = False, "", len(words)
+    for i, word in enumerate(words):
+        if _ASSIGNMENT_RE.match(word):
+            continue
+        name = word.rpartition("/")[2]
+        known = name.replace(unread, "") == "hermes" or (before == "-m" and word.startswith("hermes_cli"))
+        if known or (unread in name and not word.startswith("-") and not before.startswith("-")):
+            at = i + 1
+            break
+        if not (name in _RUNNERS or name in _SHELL_WORDS or word.startswith("-") or before.startswith("-")
+                or name.startswith("python") or re.fullmatch(r"[\d.]+[smhd]?", word)):
+            return False
+        if name in _READERS or name in _SUBCOMMAND_READERS:
+            return False
+        before = word
+    rest = words[at:] + ([unread] if fed else [])
+    while rest and rest[0].startswith("-"):
+        flag, _, value = rest.pop(0).partition("=")
+        value = rest.pop(0) if flag in _HERMES_VALUED and not value and rest else value
+        if flag in ("-p", "--profile") and here and value and unread not in value and value != here:
+            return False
+    rest = [w for w in rest if not w.startswith("-")]
+    verb, sub, names = (rest + ["", ""])[0], (rest + ["", ""])[1], rest[2:]
+    if unread in verb or (unread in sub and verb in ("config", "plugins")):
+        return known
+    if verb == "config":
+        return sub in ("set", "unset", "edit", "migrate", "reset")
+    return (verb == "plugins" and bool(re.fullmatch(_PLUGIN_VERBS, sub))
+            and (not names or any(unread in n or PLUGIN_DIR in n for n in names)))
 
 
 def _pipeline(command: str) -> Optional[list]:
-    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\\\n", " ").replace("\n", " ; ")
+    text = _HARMLESS_REDIRECT_RE.sub(" ", command).replace("\n", " ; ")
     if "`" in text or "$(" in text:
         return None
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
@@ -775,7 +913,7 @@ _PLAIN_NAME_RE = re.compile(r"[\w./+:@%\[-]+")
 
 def _raw_words(command: str) -> Optional[list]:
     out, word, quote, i = [], "", "", 0
-    text = command.replace("\\\n", " ")
+    text = command
     while i < len(text):
         c = text[i]
         if c == "\\" and quote != "'" and i + 1 < len(text):
@@ -841,7 +979,7 @@ class SessionFolders:
             return
         if args.get("workdir"):
             return
-        command = str(args.get("command") or "")
+        command = shelltext.joined(str(args.get("command") or ""))
         readable = _names_readable(command, scripts=True)
         if readable and not _CD_RE.search(command):
             return
@@ -860,17 +998,98 @@ class SessionFolders:
                 self._seen.pop(next(iter(self._seen)))
 
 
-def _file_touch(raw: str, path: Path, home: Optional[Path]) -> Optional[str]:
+# The headers Hermes' own patch parser accepts (tools/builtin/files/v4a.py): at the start of a line, spaces optional.
+_PATCH_FILE_RE = re.compile(r"\*\*\*\s*(Update|Add|Delete)\s+File:\s*(.+)")
+_PATCH_MOVE_RE = re.compile(r"^\*\*\*\s*Move\s+File:\s*", re.M)
+_PATCH_HEADER_RE = re.compile(r"\*\*\*\s*(?:(?:Update|Add|Delete|Move)\s+File|Move\s+to)\b", re.I)
+_SPACE_RE = re.compile(r"\s*")
+
+
+def _moved_files(text: str) -> "tuple[list, int]":
+    """(from, to) of every Move header, and how many have no readable target. Hermes puts a header whose `->` or target
+    stands on a later line onto one line before it parses, so it is read across lines here."""
+    def line_end(at: int) -> int:
+        end = text.find("\n", at)
+        return len(text) if end < 0 else end
+
+    moves, unread = [], 0
+    for header in _PATCH_MOVE_RE.finditer(text):
+        start, end = header.end(), line_end(header.end())
+        arrow = text.find("->", start + 1, end)
+        if arrow < 0:
+            arrow = _SPACE_RE.match(text, end).end()
+        source, target = text[start:min(arrow, end)].strip(), ""
+        if text.startswith("->", arrow):
+            at = _SPACE_RE.match(text, arrow + 2).end()
+            target = text[at:line_end(at)].strip()
+        if source and target and not any(n.startswith("***") for n in (source, target)):
+            moves.append((source, target))
+        else:
+            unread += 1
+    return moves, unread
+
+
+def _patched(text: str) -> "tuple[list, bool]":
+    """(what happens, file) for every file a patch text names, and whether it has a header that cannot be read."""
+    moves, unread = _moved_files(text)
+    found = [place for source, target in moves for place in (("moves", source), ("replaces", target))]
+    for line in text.split("\n"):
+        header = _PATCH_FILE_RE.match(line)
+        if header and header.group(2).strip():
+            found.append(("deletes" if header.group(1) == "Delete" else "edits", header.group(2).strip()))
+        elif _PATCH_HEADER_RE.match(line) and not _PATCH_MOVE_RE.match(line):
+            unread += 1
+    return found, bool(unread)
+
+
+def _edits(args: dict) -> "tuple[list, bool]":
+    """_patched for a whole write_file or patch call: its `path` and its patch text."""
+    found, unread = _patched(str(args.get("patch") or ""))
+    return ([("edits", str(args["path"]))] if args.get("path") else []) + found, unread
+
+
+def _edited_files(args: dict) -> list:
+    return [name for _, name in _edits(args)[0]]
+
+
+def _listed(parts: list, most: int = 5) -> str:
+    parts = list(dict.fromkeys(parts))
+    more = len(parts) - most
+    if more > 0:
+        return f"{', '.join(parts[:most])} and {more} more"
+    return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+
+
+def _guarded_file(raw: str, path: Path, home: Optional[Path]) -> Optional[str]:
     if _is_plugin_code(path, home):
-        return f"edits WPBrücke's own code ({raw})"
+        return f"WPBrücke's own code ({raw})"
     if _is_plugin_data(path, home):
-        return f"edits WPBrücke's site files or desk ({raw})"
+        return f"WPBrücke's site files or desk ({raw})"
     names = set(_SETTINGS_FILES)
     if home is not None and path.is_absolute():
         if _spellings(path) & set().union(*(_spellings(home / n) for n in names)):
-            return f"edits {path}"
+            return str(path)
         return None
-    return f"edits {raw}" if path.name in names else None
+    return raw if path.name in names else None
+
+
+def _hermes_settings(text: str, verbs: list, home: Optional[Path]) -> str:
+    """The verbs, and which settings `hermes config set` changes. A name this profile's config does not hold may be anything, so
+    it is not repeated; a value only when it is a plain switch."""
+    try:
+        config = profile_mod.read_config(home) if home is not None else {}
+    except Exception:
+        config = {}
+    named = []
+    for name, value in _CONFIG_SET_RE.findall(text):
+        at: Any = config
+        for part in name.split("."):
+            at = at.get(part) if isinstance(at, dict) else None
+        known = at is not None or name.startswith(("approvals.", f"plugins.entries.{PLUGIN_DIR}."))
+        named.append((f"{name} to {value}" if value else name) if known else "a setting that is not in this profile's config yet")
+    named.sort(key=lambda name: not name.startswith("approvals."))
+    named += [verb for verb in verbs if verb not in ("config set", "config unset")]
+    return f" ({_listed(named)})" if named else ""
 
 
 def settings_touch(tool_name: str, args: Any, home: Optional[Path], *,
@@ -879,35 +1098,67 @@ def settings_touch(tool_name: str, args: Any, home: Optional[Path], *,
     if tool_name not in GUARDED_TOOLS or not isinstance(args, dict):
         return None
     if tool_name in ("write_file", "patch"):
-        raw = str(args.get("path") or "")
-        if not raw:
-            return None
-        for user_home in _user_homes(home):
+        files, unread = _edits(args)
+        if str(args.get("patch") or "").strip() and not files:
+            return "edits files with a patch text that names no file"
+        hits = []
+        for (does, raw), user_home in itertools.product(files, _user_homes(home)):
             path = Path(_tilde(raw, user_home))
             places = [path] if path.is_absolute() or not cwds else [Path(c) / path for c in sorted(cwds)]
-            for place in places:
-                what = _file_touch(raw, place, home)
-                if what:
-                    return what
-        return None
+            place = next(filter(None, (_guarded_file(raw, p, home) for p in places)), None)
+            hits += [f"{does} {place}"] if place else []
+        if unread:
+            hits.insert(0, "has a patch header that WPBrücke cannot read")
+        return _listed(hits) if hits else None
     text = str(args.get("command") or args.get("code") or "")
+    if tool_name != "terminal":
+        listed = re.sub(r"""["',\[\]()\s]+""", " ", _PROMPT_RE.sub(r"\1_", text))  # ["hermes", "plugins", ...] as plain words
+        return _listed(_touched(tool_name, text, args, home, cwds, listed)) or None
+    # What this shell reads; then what another shell reads that gets the text on, or with Windows line ends.
+    read = shelltext.joined(text)
+    calls = shelltext.commands(read)
+    here = profile_mod.current_name(home) if home is not None else ""
+    unread = any(_hermes_unread(words, here) for words in calls)
+    if not unread and _only_reads(read):
+        return None
+    spoken = " ;\n".join(" ".join(_without_prompt(words)) for words in calls)
+    hits = [hit for t in dict.fromkeys((read, text.replace("\\\n", ""), text.replace("\\\r\n", "").replace("\\\n", "")))
+            for hit in _touched(tool_name, t, args, home, cwds, spoken)]
+    if unread:
+        hits.append("runs a hermes command with a part that WPBrücke cannot read")
+    return _listed(hits) if hits else None
+
+
+# What `hermes -z` is asked, in code: a text and no verb
+_PROMPT_RE = re.compile(r"""(["'](?:-z|--oneshot)["']\s*,\s*)(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""")
+_THROUGH_HERMES = "changes Hermes settings through the hermes command"
+
+
+def _without_prompt(words: list) -> list:
+    """The words of a command without what `hermes -z` is asked, which is a text and no verb."""
+    out, named, before = [], False, ""
+    for word in words:
+        out.append("_" if named and before in ("-z", "--oneshot") else word)
+        named, before = named or word.rpartition("/")[2] == "hermes", word
+    return out
+
+
+def _touched(tool_name: str, text: str, args: dict, home: Optional[Path], cwds: Optional[frozenset], spoken: str = "") -> list:
+    """What a command or code would change; ``spoken`` holds its commands as plain words."""
     workdir = args.get("workdir") if tool_name == "terminal" else None
     shell = tool_name == "terminal"
-    if shell and _only_reads(text):
-        return None
     written = _written_only(text) if shell else None
     lowered = (text if written is None else written).lower()
     sessions = sorted(cwds) if cwds and not workdir else [None]
-    found = {_named(text, home, workdir, session, shell) for session in sessions}
-    kind = next((k for k in _KINDS if k in found), None)
-    if kind is None and _names_settings_key(lowered, tool_name):
-        kind = "settings"
-    if kind is None and "hermes" in lowered and _hermes_changes_here(lowered, home):
-        kind = "hermes"
-    if kind is None:
-        route = _PAGE_ROUTE_RE.search(lowered)
-        kind = next((g for g in route.groups() if g), None) if route else None
-    return _WHAT[kind] if kind else None
+    found = set().union(*(_named(text, home, workdir, session, shell) for session in sessions))
+    if _names_settings_key(lowered, tool_name):
+        found.add("settings")
+    hits = [f"runs a command that can change {_listed([_PLACES[k] for k in _PLACES if k in found])}"] if found else []
+    calls = {t: _hermes_changes_here(t.lower(), home) for t in (spoken, text) if "hermes" in t.lower()}
+    if any(calls.values()):
+        said = "\n".join(t for t, verbs in calls.items() if verbs)
+        hits.append(f"{_THROUGH_HERMES}{_hermes_settings(said, sum(calls.values(), []), home)}")
+    return hits + [_ROUTES[next(filter(None, groups))] for groups in _PAGE_ROUTE_RE.findall(lowered)]
 
 
 def _scrub_env_assign(m: "re.Match") -> str:
@@ -921,17 +1172,20 @@ def _call_excerpt(tool_name: str, args: Any, get_secret: Optional[Callable[[str]
                   limit: int = 180) -> str:
     """A compact, secret-scrubbed excerpt of the command/path/code that triggered the guard."""
     given = args if isinstance(args, dict) else {}
-    raw = str(given.get("path") if tool_name in ("write_file", "patch")
+    raw = str(" ".join(_edited_files(given)) if tool_name in ("write_file", "patch")
               else given.get("command") if tool_name == "terminal"
               else given.get("code") or "")
-    if not raw:
-        return ""
+    return _clean(raw, get_secret, limit, "[excerpt unavailable]") if raw else ""
+
+
+def _clean(raw: str, get_secret: Optional[Callable[[str], Optional[str]]], limit: int, failed: str = "") -> str:
+    """``raw`` on one line, without secrets."""
     try:
         known = redact_mod.known_secrets(get_secret)
         scrubbed = redact_mod.scrub_text(raw, known, previews=False)
         scrubbed = _ENV_SECRET_RE.sub(_scrub_env_assign, scrubbed)
     except Exception:
-        return "[excerpt unavailable]"
+        return failed
     compact = re.sub(r"\s+", " ", scrubbed).strip()
     return compact if len(compact) <= limit else compact[:limit - 1].rstrip() + "…"
 
@@ -955,6 +1209,8 @@ def make_settings_guard(run_context: Callable[[], Any], enabled_here: Callable[[
         key = str(task_id or session_id or "")
         try:
             what = settings_touch(tool_name, args, here, cwds=folders.where(key) if key else None)
+        except _TooManyPlaces:
+            what = "names more folders and files than WPBrücke's settings guard can check"
         except Exception:
             what = "could not be checked by WPBrücke's settings guard"
         try:
@@ -969,6 +1225,7 @@ def make_settings_guard(run_context: Callable[[], Any], enabled_here: Callable[[
         except Exception:
             pass  # fail closed: keep the guard on
         excerpt = _call_excerpt(tool_name, args, get_secret=get_secret)
+        what = _clean(what, get_secret, 1200) or "touches a guarded file whose name cannot be shown"
         try:
             reason = run_context().unattended_reason()
         except Exception:
@@ -978,7 +1235,8 @@ def make_settings_guard(run_context: Callable[[], Any], enabled_here: Callable[[
             return block("guardrail", f"This call {what}{detail}, which can change WPBrücke's own rules, and "
                                       f"{reason}, so no one can approve it.")
         given = args if isinstance(args, dict) else {}
-        subject = str(given.get("path") or given.get("command") or given.get("code") or "")
+        subject = str("\n".join(_edited_files(given)) or given.get("patch") or given.get("command")
+                      or given.get("code") or "")
         digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:12]
         trigger = f"\nTriggered by {tool_name}: {excerpt}" if excerpt else ""
         return {"action": "approve", "rule_key": f"{RULE_NS}settings:{tool_name}:{digest}",

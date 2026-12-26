@@ -177,12 +177,17 @@ def sync(groups: list, sites_store: Any) -> list:
         if not g.url:
             continue
         try:
-            all_sites = [s for s in sites_store.all() if "error" not in s]
+            files = sites_store.all()
+            all_sites = [s for s in files if "error" not in s]
             mine = next((s for s in all_sites if s.get("key_slot") == g.n), None)
             if mine is not None:
                 changes = {k: v for k, v in (("url", g.url), ("login", g.user)) if mine.get(k) != v}
                 if changes:
                     sites_store.update(mine["id"], changes, "settings")
+                continue
+            broken = next((s for s in files if "error" in s and s["key_slot"] in (g.n, None)), None)
+            if broken is not None:  # it may be this group's file: a new one would make a second site of it
+                problems.append({"group": g.n, "error": "invalid", "message": broken["error"]})
                 continue
             public = next((s for s in all_sites if not s.get("key_slot") and host(s.get("url", "")) == g.host), None)
             if public is not None:

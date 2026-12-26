@@ -45,12 +45,12 @@ No op asks for a card: reads need none, and writes run inside the site's level.
 
 ## Store change-set kinds (`wp_changeset`, connector 0.7.0+)
 
-Stage store configuration into the same site change set for one administrator **Apply** (requires `manage_woocommerce`) and snapshot **Undo**:
+Stage store configuration into the same site change set for one **Apply** by an administrator or shop manager (requires `manage_woocommerce`) and snapshot **Undo**:
 
 | Kind | Key / Shape | What it stages |
 |---|---|---|
 | `wc_setting` | allowlisted option key (`woocommerce_store_*`, `woocommerce_currency*`, `woocommerce_allowed_countries`, `woocommerce_email_from_*`, `woocommerce_email_*_color`, etc.) | store address, currency, selling/shipping countries, and email styling (never email recipient keys, `enabled`, or IBANs) |
-| `wc_shipping_zone` | zone key + `{name, locations[], methods[{type: flat_rate|free_shipping|local_pickup, ...}]}` | shipping zones and methods; Undo preserves zone method instance IDs |
+| `wc_shipping_zone` | zone key + `{name, locations[], methods[{type: flat_rate|free_shipping|local_pickup, ...}]}` | shipping zones and methods. Only what the line names changes: leave regions or methods out to keep them. To change a method, send its `instance_id` (read it from the staged line's `base.value.methods`); without one the line is refused when the zone has several methods of that type. Remove a method, a third-party one too, with `{method_id, instance_id, remove: true}`. Needs connector 0.7.1: an older one deletes every region and method the line leaves out |
 | `wc_offline_payment` | `bacs` or `cod` (`{title, description, instructions}`) | offline payment copy only (never `enabled` and never `woocommerce_bacs_accounts`/IBANs) |
 | `wc_tax_display` | allowlisted display key (`woocommerce_tax_display_shop`, `woocommerce_tax_display_cart`, `woocommerce_price_display_suffix`, `woocommerce_tax_total_display`, `woocommerce_prices_include_tax`, `woocommerce_gzd_small_enterprise`) | tax display & small-enterprise (`§ 19 UStG`) flags; math-changing keys carry a clear review warning; tax rates stay the person's |
 | `wc_withdrawal` | `woocommerce_withdraw_from_contract_page_id`, `eu_owb_woocommerce_enable_embed`, `eu_owb_woocommerce_embed_everywhere` | Germanized EU withdrawal button page and reach |
@@ -124,6 +124,6 @@ log (`wp_doctor action=log`, tool `wp_pack`, the product name as its label).
   gateway `enabled` flags, email recipients, or tax rates, and never deletes a product. WooCommerce's abilities
   for orders/customers are seen but not enabled (`wp_doctor` lists them).
 - Store settings and coupons are never written live directly by Hermes: they are staged via `wp_changeset`
-  (`wc_*` kinds) and take effect only when an administrator clicks **Apply** on WPBrücke Review.
+  (`wc_*` kinds) and take effect only when an administrator or shop manager clicks **Apply** on WPBrücke Review.
 - It never publishes products or creates live product terms (`manage-terms`) at the Drafts level, and never
   edits another user's draft product.

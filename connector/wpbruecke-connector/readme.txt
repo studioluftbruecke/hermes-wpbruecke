@@ -4,7 +4,7 @@ Tags: drafts, preview, review, seo, elementor
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.7.0
+Stable tag: 0.7.1
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -35,7 +35,12 @@ few things WordPress does not have on its own:
 * **Update counts** from WordPress' own update checks, including premium plugins and themes that use
   their own updaters. Only users who may update plugins see them.
 * **A review screen** (`wp-admin/admin.php?page=wpbruecke-review&post=ID`) with buttons to publish,
-  schedule, apply a draft copy to its live post, and apply a staged GeneratePress colour palette.
+  schedule, apply a draft copy to its live post, and apply, undo or discard staged site changes.
+* **Staged site changes**: the assistant proposes changes of the site title, menus, reading and general
+  settings, Additional CSS, GeneratePress and GenerateBlocks settings, Elements and styles, and
+  WooCommerce store settings. They wait on the review screen, each with its value before and after and
+  everything it writes. An administrator, for the WooCommerce lines also a shop manager, applies all or
+  some of them and can undo the last 20 applies.
 * **The page builder of each post and page** (REST field `wpbruecke_builder`): block editor, classic
   editor, Elementor, Divi, WPBakery, Beaver Builder, Bricks, Oxygen or Breakdance, read from the
   post's builder meta. Only users who may edit the post see it. The assistant uses it to leave a
@@ -59,23 +64,52 @@ few things WordPress does not have on its own:
   every send. Drafts, previews and test emails go through three routes of this plugin that lend
   FluentCRM's "Write and send emails" permission for one fixed FluentCRM call each (previews and test
   emails also "Read contacts", so they render against the Hermes user's own contact, never a
-  customer's). Works with free
-  FluentCRM and FluentCRM Pro.
+  customer's). Two more boxes let it create newsletter signup forms (always with double opt-in and a
+  consent checkbox) and lists and tags. Works with free FluentCRM and FluentCRM Pro.
+* **A Fluent Forms screen** (Settings → WPBrücke Fluent Forms, administrators only) where you tick what
+  the assistant may do: read forms, create unpublished forms, change fields, styling and email
+  notifications, and put a form into a draft page. Notifications go only to the addresses you save
+  there. Form entries, integrations and payments are never open to it.
+* **A FluentBooking screen** (Settings → WPBrücke FluentBooking, administrators only) where you pick one
+  host calendar and tick whether the assistant may read it and change its event types and weekly hours.
+  Bookings and attendees are never open to it, and it cannot delete anything.
+* **Events** (The Events Calendar): lists, creates and updates events, venues and organizers with the
+  rights the assistant's own user has.
+* **Legal pages**: the assistant can create draft pages for imprint, privacy and terms without text. They
+  stay out of search engines and cannot be published until you confirm on the review screen that your
+  own legal text is in.
 * **Abilities** (`wpbruecke/site-facts`, `wpbruecke/gp-brand-get`, `wpbruecke/gp-brand-stage`) when
   your WordPress has the Abilities API.
 
-= It never publishes on its own =
+= What can go live, and who decides =
 
-Nothing in this plugin publishes, schedules or changes a live post by itself. The review screen only
-acts when a logged-in person clicks a button, and every button checks that person's own WordPress
-rights and a security nonce first. A person who cannot publish does not see Publish. Opening the
-screen changes nothing. The assistant's REST routes read facts, make preview links, stage a colour
-palette for review, stage and save Elementor draft copies, save draft products, and save, preview
-and test-send FluentCRM draft campaigns. The FluentCRM routes never send a campaign. One route
-changes a live post: the
-Elementor apply, which needs the caller's own right to publish and edit that post, the same right
-WordPress' REST API already gives that user. It refuses when someone edited the live page after the
-copy was staged.
+Nothing in this plugin runs by itself. It has no schedule and no background job: something changes only
+when a person clicks a button on the review screen, or when the assistant sends a request with the user
+you gave it.
+
+The review screen checks the clicking person's own WordPress rights and a security nonce. A person who
+cannot publish does not see Publish. Opening the screen changes nothing. When a draft or a staged change
+was altered after the screen was opened, the button does nothing and asks you to look again.
+
+What the assistant's requests can do depends on the role you gave its user and on the boxes you ticked.
+With the reader and drafter roles it cannot publish a post, page, product or event. These requests can
+change what visitors see:
+
+* Elementor: applying a staged copy, when the user may publish and edit the live page. It is refused when
+  someone edited the live page after the copy was staged.
+* The Events Calendar: publishing events, venues and organizers, and changing published ones, when the
+  user has that right in The Events Calendar.
+* WooCommerce: with the shop publisher role, publishing and changing its own products and their
+  variations. Product categories, tags and attributes need the right to manage product terms as well.
+* Fluent Forms: with the boxes ticked, changes of fields, styling and notifications of a published form.
+  Visitors see them at once.
+* FluentBooking: with the boxes ticked, changes of event types and weekly hours in the one calendar you
+  picked.
+* FluentCRM: campaigns are sent only when you ticked "Schedule and send campaigns" for the user, and then
+  through FluentCRM itself. The routes of this plugin send nothing but the test email.
+
+Site settings, menus, styles and store settings never change through a request. They are staged, and an
+administrator applies them, the store settings also a shop manager.
 
 = Privacy and outside services =
 
@@ -95,15 +129,16 @@ on that user's profile screen.
    account.
 3. On that user's profile screen (Users → All Users → Edit), create an application password, and
    enter the site address, the user name and that password in the WPBrücke plugin of Hermes.
-4. With FluentCRM: Settings → WPBrücke FluentCRM, pick that user, tick the boxes you want, Save.
-   Until you save, the assistant does nothing in FluentCRM.
+4. With FluentCRM, Fluent Forms or FluentBooking: open its screen under Settings (WPBrücke FluentCRM,
+   WPBrücke Fluent Forms, WPBrücke FluentBooking), pick that user, tick the boxes you want, Save. Until
+   you save, the assistant does nothing in that plugin.
 
 == Frequently Asked Questions ==
 
 = Do I need Hermes? =
 
 Yes. This plugin is the companion for the WPBrücke plugin of the Hermes agent. On its own it adds
-four roles, preview links, SEO fields, the review screen and the FluentCRM screen, and nothing uses
+four roles, preview links, SEO fields, the review screen and three settings screens, and nothing uses
 them until Hermes connects.
 
 = Does it contact any outside service? =
@@ -116,8 +151,8 @@ way round.
 Not with the reader, drafter and shop drafter roles: the reader cannot write at all, and the drafter
 and shop drafter can never publish or edit a published post or product. Publishing, scheduling and
 applying a copy happen on the review screen, when you click with your own login. The shop publisher
-role publishes its own products, because you chose that role for it. In FluentCRM the assistant sends
-a campaign only after you tick "Schedule and send campaigns" for its user.
+role publishes its own products, because you chose that role for it. "What can go live, and who decides"
+in the description lists every other case.
 
 = What happens when I deactivate it? =
 
@@ -130,15 +165,16 @@ this on every site. The drafter role and the fields stay until you delete the pl
 
 = What happens when I delete it? =
 
-The reader, drafter and shop roles and the plugin's options, the FluentCRM screen's settings
-included, are removed. Users who had only one of those roles keep their account without a role; give
+The reader, drafter and shop roles and the plugin's options, the settings of its three screens and the
+staged site changes included, are removed. Users who had only one of those roles keep their account without a role; give
 them another one. Post meta values stay in the database.
 
 = What does "Apply" do with a draft copy? =
 
 It copies the title, content, excerpt, featured image and SEO fields of the copy onto the live post
 it was made from, keeps the live post's status, and moves the copy to the trash. WordPress keeps a
-revision of the live post's old version.
+revision of the live post's old version. When the live post was changed after the copy was staged, Apply
+is not offered, so nobody's change is lost: ask Hermes to stage the change again.
 
 == Screenshots ==
 
@@ -155,8 +191,23 @@ Namespace `wpbruecke/v1`:
   plugins.
 * `POST /preview-link` with `post_id` (users who can edit that post, the reader included): a signed
   preview link and its expiry.
-* `POST /gp/brand` with `colors` and `fonts` (users who can edit posts): stores a palette for review.
-  It is applied only from the review screen.
+* `POST /gp/brand` with `colors` and `fonts` (users who can edit posts): stages a palette for review.
+* `GET /site-health`, `GET /legal`, `GET /gp/site-info`, `GET /gp/inspect` (users who can edit posts, the
+  reader included): facts about the site's mailer, legal pages and GeneratePress setup, without
+  passwords or keys.
+* `POST /gp/page-layout/<id>` (users who can edit that draft): GeneratePress layout settings of a draft.
+
+Staged site changes (the reader role may only read them):
+
+* `GET /changeset` (users who can edit posts): the staged lines and the applies that can be undone.
+* `POST /changeset` with `ops` (users who can edit posts): stages lines. HTML from a user without
+  `unfiltered_html` goes through WordPress' post filter first. No route applies them.
+* `POST /changeset/files`: font files for a staged font, kept apart until it is applied.
+* `DELETE /changeset/<op>`, `DELETE /changeset` (users who can edit posts): removes staged lines.
+* `POST /changeset/preview-link` (users who can edit posts; for an unpublished post, users who can edit
+  it): a signed link that shows the site with the staged lines, for two hours.
+* Two requests that change the staged lines at the same time: the second waits, then answers 409
+  `wpbruecke_busy`.
 
 REST field `wpbruecke_builder` on posts and pages, in the `edit` context only (users who can edit that
 post): `{id, evidence}`, where `id` is `blocks`, `classic`, `elementor`, `divi`, `wpbakery`, `beaver`,
@@ -174,12 +225,17 @@ Elementor routes (Elementor active; the reader role is refused on every POST rou
   `live_changed` when the live post changed since staging.
 * Without Elementor every route answers 409 `wpbruecke_no_elementor`.
 
-WooCommerce route (WooCommerce active; the reader role is refused):
+WooCommerce routes (WooCommerce active; the reader role is refused on every POST route):
 
 * `POST /shop/product` (users who can edit products): a new draft product, or with `id` an edit of a
-  draft product the caller may edit. Name, description, short description, prices, category ids and
-  featured image. The status is always draft. Answers 409 `wpbruecke_not_draft` for a product that is
-  not a draft, 403 `wpbruecke_cannot_edit_product` for another user's product.
+  draft product the caller may edit. Answers 409 `wpbruecke_not_draft` for a product that is not a
+  draft, 403 `wpbruecke_cannot_edit_product` for another user's product. With `allow_live`, a user who
+  may publish products edits a live one.
+* `GET /shop/product/<id>` (users who can read that product here): the product with its variations.
+* `POST /shop/variations` (users who can edit products): variations of a draft product, or of a live one
+  when the user may publish products.
+* `POST /shop/terms` (users who can publish products and manage product terms): product categories, tags
+  and attributes.
 
 FluentCRM routes (FluentCRM active; the POST routes need the named box on the FluentCRM screen for the
 calling user):
@@ -190,9 +246,50 @@ calling user):
 * `POST /fluentcrm/preview` ("Write draft campaigns"): FluentCRM's rendered email of a saved campaign.
 * `POST /fluentcrm/test` ("Send test emails"): one test copy to the address saved on the screen; an
   address in the request is ignored.
+* `POST /fluentcrm/signup-form` ("Create newsletter signup forms"): a signup form with double opt-in and a
+  consent checkbox, on request put into a draft page.
+* `POST /fluentcrm/list`, `POST /fluentcrm/tag` ("Create lists and tags"): one list or tag.
 * A box that is off answers 403 `wpbruecke_fcrm_box_off`; without FluentCRM, 409 `wpbruecke_fcrm_inactive`.
 
+Fluent Forms routes (Fluent Forms with its MCP switch on; each needs its box on the Fluent Forms screen):
+
+* `GET /fluentforms/permissions` (users who can edit posts): the calling user's boxes.
+* `POST /fluentforms/<operation>`: `forms-context`, `list-forms`, `get-form`, `get-form-styling` and
+  `fluentform/list-email-notifications` read; `create-form` makes an unpublished form; `embed` puts a
+  form into a draft; `update-form-fields`, `update-form-styling` and
+  `fluentform/upsert-email-notification` change a form, published ones at once, and answer
+  `form_status`.
+
+FluentBooking routes (each needs its box on the FluentBooking screen; only the picked calendar):
+
+* `GET /fluentbooking/permissions`: the calling user's boxes and calendar.
+* `GET /fluentbooking/<operation>`: `calendar`, `event-types`, `availabilities`, `slots`.
+* `POST /fluentbooking/<operation>`: `event-type`, `availability`.
+
+Events routes (The Events Calendar active; its own rights decide):
+
+* `GET /events/status`, `embed`, `list`, `get`, `venues`, `venue`, `organizers`, `organizer`.
+* `POST /events/create`, `update`, `venue-create`, `venue-update`, `organizer-create`,
+  `organizer-update`. The status is draft unless the request names another one; publishing needs the
+  right to publish.
+
 == Changelog ==
+
+= 0.7.1 =
+* The review screen does only what you saw. When a staged change, a draft or the live page behind a copy was altered after you opened the screen, its buttons do nothing and ask you to look again. A staged copy can no longer be pointed at another live page, and a font file replaced after staging is not installed.
+* The review screen shows everything a line writes, such as the full markup of an Element, and what an empty field removes. The name of a line no longer hides its content. Lines with markup start unfolded.
+* It names common ways to run code or load another site: scripts, event handlers, embedded frames, redirects, base addresses, and forms or stylesheets from another host. It cannot name every way, so read the markup before you apply it.
+* Markup from a user who may not save scripts is cleaned when it is staged, and the line says what was removed.
+* A preview link for staged site changes no longer opens another user's unpublished post.
+* A draft copy is not applied when its live page was changed after the copy was staged. Plugins that filter post meta in wp-admin do not make an untouched page look changed.
+* One click on Undo undoes one Apply. The screen names the lines it restores.
+* Putting a form into a page no longer damages other blocks of that page, and Elements, Global Styles, Conditions, menus, shop terms and coupons keep their backslashes, also on Undo.
+* An Element or Overlay keeps its content when a line leaves the content out.
+* Undo names the lines it could not restore and can be tried again for them. An Apply that is cut off keeps an Undo for the lines it wrote. Requests at the same time no longer overwrite each other.
+* Staging no longer stops for good after 200 lines.
+* Changing a shipping zone keeps its regions, its order and every method the change does not name. A line that does not make clear which method it means is refused. Answers no longer carry the settings of third-party shipping methods.
+* The Fluent Forms screen and the answers say when a change reaches a published form.
+* This readme lists everything the assistant's requests can change.
 
 = 0.7.0 =
 * Fluent Forms admin screen (Settings -> WPBrücke Fluent Forms) and one-call lent routes (`POST wpbruecke/v1/fluentforms/{op}`, `GET wpbruecke/v1/fluentforms/permissions`): allowlisted single-step forms with GDPR consent, token styling, admin-saved notification recipients, draft-only embeds, and zero permanent Fluent Forms rights or Manager entries.

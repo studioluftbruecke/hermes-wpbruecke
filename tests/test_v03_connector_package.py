@@ -79,6 +79,8 @@ def test_the_page_needs_the_version_this_plugin_ships():
     found = re.search(r"^const CONNECTOR_NEEDED = '([^']+)'", js, re.M)
     assert found, "desktop/plugin.js CONNECTOR_NEEDED not found"
     assert found.group(1) == cz.CONNECTOR_VERSION, "bump CONNECTOR_NEEDED in desktop/plugin.js with the connector"
+    harness = (ROOT / "tests" / "desktop_page_harness.mjs").read_text(encoding="utf-8")
+    assert f"const CONNECTOR = '{cz.CONNECTOR_VERSION}'" in harness, "bump CONNECTOR in tests/desktop_page_harness.mjs too"
 
 
 # --- the FastAPI route ------------------------------------------------------------------------

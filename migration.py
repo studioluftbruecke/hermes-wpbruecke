@@ -64,7 +64,7 @@ def migrate(store: Store, get_setting: Callable[[str, Any], Any], get_secret: Ca
             raw = yamlish.load(path.read_text(encoding="utf-8")) or {}
             slot = int(raw.get("key_slot") or 0)
             url = normalise_url(str(raw.get("url") or ""))
-        except (OSError, ValueError, TypeError):
+        except Exception:  # nothing one file holds may stop the others
             continue
         login = str(raw.get("login") or "").strip()
         if 1 <= slot <= settings_mod.LEGACY_SLOTS:

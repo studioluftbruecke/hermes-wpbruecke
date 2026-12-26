@@ -183,7 +183,17 @@ def _suggest(base: str, location: str) -> str:
     return f"{p.scheme}://{p.netloc}{path}".rstrip("/")
 
 
-def _xmlrpc_profile(client: WordPressClient, user: str, password: str) -> str:
+def app_passwords_on(client: WordPressClient) -> bool:
+    """Whether WordPress takes application passwords now. While they are off it refuses a good one like a dead one."""
+    try:
+        index = _json(client.raw("GET", "/wp-json/", auth=False))
+    except WPError:
+        return False
+    auth = index.get("authentication") if isinstance(index, dict) else None
+    return isinstance(auth, dict) and "application-passwords" in auth
+
+
+def xmlrpc_profile(client: WordPressClient, user: str, password: str) -> str:
     """'ok', 'refused' (fault 403) or 'off' (XML-RPC unavailable or anything else)."""
     body = xmlrpc.client.dumps((1, user, password), "wp.getProfile").encode()
     try:
@@ -273,7 +283,7 @@ def check(group: groups_mod.Group, record: Optional[groups_mod.PairingRecord], s
         code = str(body.get("code") or "") if isinstance(body, dict) else ""
         if code in WRONG_CREDENTIAL_CODES:
             return stop("wrong_credentials")
-        verdict = _xmlrpc_profile(public, group.user, password or "")
+        verdict = xmlrpc_profile(public, group.user, password or "")
         return stop({"ok": "header_stripped", "refused": "wrong_credentials"}.get(verdict, "cannot_tell"))
     me = _json(me_resp) if me_resp.status == 200 else None
     if not isinstance(me, dict):

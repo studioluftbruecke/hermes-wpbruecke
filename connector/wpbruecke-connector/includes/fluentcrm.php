@@ -918,7 +918,7 @@ function wpbruecke_rest_fcrm_signup_form( WP_REST_Request $request ) {
 			? sprintf( '<!-- wp:shortcode -->%s<!-- /wp:shortcode -->', $shortcode )
 			: $block_markup;
 		$content = trim( (string) $epost->post_content . "\n\n" . $markup );
-		wp_update_post( array( 'ID' => $embed_post_id, 'post_content' => $content ) );
+		wp_update_post( array( 'ID' => $embed_post_id, 'post_content' => wp_slash( $content ) ) );
 		$embed_info = array(
 			'post_id'     => $embed_post_id,
 			'post_status' => $epost->post_status,
@@ -932,7 +932,7 @@ function wpbruecke_rest_fcrm_signup_form( WP_REST_Request $request ) {
 	if ( $pref_post_id ) {
 		$ppost = get_post( $pref_post_id );
 		if ( false === strpos( (string) $ppost->post_content, '[fluentcrm_pref]' ) ) {
-			wp_update_post( array( 'ID' => $pref_post_id, 'post_content' => trim( (string) $ppost->post_content . "\n\n" . $pref_snippet ) ) );
+			wp_update_post( array( 'ID' => $pref_post_id, 'post_content' => wp_slash( trim( (string) $ppost->post_content . "\n\n" . $pref_snippet ) ) ) );
 		}
 		$pref_info = array( 'post_id' => $pref_post_id, 'post_status' => $ppost->post_status, 'shortcode' => '[fluentcrm_pref]' );
 	} elseif ( ! empty( $body['create_preferences_draft'] ) ) {

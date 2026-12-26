@@ -21,11 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import mimetypes
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote
 
 from .. import builders
 from .. import packs as packs_mod
@@ -34,7 +37,7 @@ from ..packs.elementor import pack as el_pack
 from ..packs.elementor import widgets as el_widgets
 from ..client import WPError
 from ..access import DRAFT_ACTIONS
-from ..desk import Desk, DeskError
+from ..desk import OPEN, STAGED, Desk, DeskError, is_gone, names_live
 from ..runtime import NotFound, Runtime
 
 ACTIONS = ("create", "update", "upload_media", "stage", "set_seo", "publish", "schedule", "apply")
@@ -62,8 +65,9 @@ SCHEMA = {
         "action=upload_media: an image file with alt text. action=set_seo: title/description on a draft, or as a "
         "staged copy for a published post. Publish level only: action=publish (id) publishes a draft; "
         "action=schedule (id, date as local ISO time like 2026-12-01T09:00) schedules it; action=apply (item = the "
-        "desk item of a staged copy, or id = the copy) copies title, content, excerpt and SEO fields onto the live "
-        "post and deletes the copy. A page made with a page builder (Elementor, Divi, WPBakery, Beaver Builder, "
+        "desk item of a staged copy, or id = the copy) puts every staged change (title, content, excerpt, slug, featured "
+        "image, categories, tags, SEO fields) on the live post, reads it back and then deletes the copy; it is refused "
+        "(live_changed) when the live post was changed after staging: stage again. A page made with a page builder (Elementor, Divi, WPBakery, Beaver Builder, "
         "Bricks, Oxygen, Breakdance) whose pack is not on keeps its body: update, stage and apply refuse a content "
         "change (builder_page) and still write title, excerpt, SEO fields and featured image. An Elementor page on a "
         "site whose Elementor pack is on changes through elementor_edits instead of content (update on a draft, "
@@ -363,6 +367,36 @@ def upload(client, path: str, alt: str, title: str = "") -> dict:
     return upload_bytes(client, data, mime, name, alt, title=title)
 
 
+def mark_changed(desk: Desk, item: Optional[dict]) -> Optional[dict]:
+    """A write changed this item's draft: it waits for a review again and its proof no longer counts."""
+    if item is None or item["state"] not in OPEN:
+        return item
+    return desk.mark_changed(item["id"])
+
+
+def _item_for(desk: Desk, site: dict, ptype: str, post: dict, kind: str, created_by: str,
+              before: Optional[dict] = None) -> dict:
+    """A desk item for a draft that has none. A staged copy the person discarded comes back as the staged change
+    it is, with the state of the live post it was made from, or its age where 0.7.1 kept no state. SEO fields set
+    on a draft that is not live make it a new draft like any other: there is nothing to apply it to. ``before``:
+    the draft before this write; a copy staged elsewhere is as old as that, or a later edit of the live post is lost."""
+    was = desk.find_discarded(site["id"], post["id"]) or {}
+    was = was if was.get("source_id") else {}
+    source = was.get("source_id") or names_live(post) or None
+    kind = was["kind"] if was else f"new_{ptype}" if not source else kind if kind in STAGED else "staged_edit"
+    item = desk.create(site=site["id"], site_url=site["url"], kind=kind, wp_type=ptype,
+                       wp_id=post["id"], title=_title(post), created_by=created_by, source_id=source,
+                       link=post.get("link") or "", live_status=post.get("status"))
+    kept = {k: was[k] for k in ("live_state", "slug", "terms", "source_by") if k in was}
+    if source and not was:
+        kept["source_by"] = "wordpress"
+        if (before or {}).get("modified_gmt"):
+            kept["created_at"] = before["modified_gmt"]
+    if was and "live_state" not in was:
+        kept["created_at"] = was["created_at"]
+    return desk.update(item["id"], **kept) if kept else item
+
+
 def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: str = "",
             trace: Optional[dict] = None) -> dict:
     """``trace`` (optional) receives what the write log needs: the post's title before and after."""
@@ -398,9 +432,11 @@ def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: st
     for tax in ("categories", "tags"):
         if args.get(tax):
             ids, missing = _terms(client, tax, args[tax])
-            body[tax] = ids
-            if missing:
-                notes.append(f"{tax} not found (not created): {', '.join(missing)}")
+            if missing:  # a part of the list would take the other terms off the post
+                notes.append(f"{tax} not found (not created): {', '.join(missing)}. No {tax} were sent, so the {tax} stay "
+                             "as they are. Correct the name, or have it created in WordPress, and send them again")
+            else:
+                body[tax] = ids
     if args.get("featured_image"):
         fi = args["featured_image"]
         if not str(fi.get("alt") or "").strip():
@@ -460,6 +496,8 @@ def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: st
             item = desk.create(site=site["id"], site_url=site["url"], kind=kind, wp_type=ptype, wp_id=post["id"],
                                title=_title(post), created_by=created_by, source_id=pid, link=post.get("link") or "",
                                live_status=post.get("status"), note=str(args.get("note") or ""))
+            desk.update(item["id"], live_state=_live_state(live), **_asked(body))
+            notes += _review_gap(body)
             after = client.get(f"{route}/{pid}", context="edit")
             out.update(wp_id=post["id"], source_id=pid, desk_item=item["id"], links=item["links"],
                        live_unchanged=after.get("modified_gmt") == live.get("modified_gmt"))
@@ -471,24 +509,62 @@ def execute(rt: Runtime, p: Plan, created_by: str = "hermes", automation_run: st
                              "stored body, so its preview does not show the page as visitors see it; apply copies "
                              "title, excerpt and SEO fields and keeps the live body")
         else:
+            item = desk.find(site["id"], pid)
+            asked = _asked(body, item) if (item or {}).get("source_id") or names_live(live) else {}
+            if asked:
+                notes += _review_gap(body)
+                body.pop("slug", None)
             post = client.post(f"{route}/{pid}", body) if body else live
             trace.update(after_title=_title(post), label=_title(post) or trace.get("label"))
-            item = desk.find(site["id"], pid)
             if item is None:
-                item = desk.create(site=site["id"], site_url=site["url"],
-                                   kind="seo_fix" if p.action == "set_seo" else ("new_page" if ptype == "page" else "new_post"),
-                                   wp_type=ptype, wp_id=pid, title=_title(post), created_by="person"
-                                   if live.get("author") != (p.facts.get("user") or {}).get("id") else created_by,
-                                   link=post.get("link") or "", live_status=post.get("status"))
+                item = _item_for(desk, site, ptype, post, "seo_fix" if p.action == "set_seo" else f"new_{ptype}", "person"
+                                 if live.get("author") != (p.facts.get("user") or {}).get("id") else created_by, live)
             elif item["state"] in ("changes_requested",):
                 item = desk.move(item["id"], "revise", "hermes", str(args.get("note") or "revised"))
             elif args.get("note"):
                 item = desk.note(item["id"], "hermes", str(args["note"]))
+            if asked:
+                desk.update(item["id"], **asked)
+            if body or asked:
+                item = mark_changed(desk, item)
             out.update(wp_id=pid, status=post.get("status"), desk_item=item["id"], links=item["links"])
+    embeds = _embed_note(client, site, p.facts, body.get("content") or "")
+    if embeds:
+        notes.append(embeds)
     if notes:
         out["notes"] = notes
     out["next"] = f"run wp_proof with item={out.get('desk_item')} to render it at three widths"
     return out
+
+
+def _embed_note(client, site: dict, facts: dict, content: str) -> Optional[str]:
+    from .. import legal as legal_mod
+    if not legal_mod.detect_embeds(content, site_host=site["url"]):
+        return None
+    consent = None
+    if facts.get("connector") or facts.get("connector_ns"):
+        try:
+            consent = legal_mod.fetch(client).get("consent")
+        except WPError:
+            pass
+    return legal_mod.embed_note(content, consent, site_host=site["url"])
+
+
+def _asked(body: dict, item: Optional[dict] = None) -> dict:
+    """What a staged copy's desk item keeps for apply: the terms asked for, so that apply takes off no others, and
+    the address, which the copy must not hold or WordPress would not give it to the live post."""
+    if not any(k in body for k in ("slug", "categories", "tags")):
+        return {}
+    terms = {**((item or {}).get("terms") or {}), **{k: body[k] for k in ("categories", "tags") if k in body}}
+    slug = body.get("slug") or (item or {}).get("slug")
+    return {**({"terms": terms} if terms else {}), **({"slug": slug} if slug else {})}
+
+
+def _review_gap(body: dict) -> list:
+    names = {"slug": "address (slug)", "categories": "categories", "tags": "tags"}
+    staged = [word for key, word in names.items() if key in body]
+    return [f"{', '.join(staged)}: apply here or on the desk puts this on the live post. The Apply button on the review "
+            "screen in WordPress does not, so the person sets it there by hand"] if staged else []
 
 
 def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, trace: dict,
@@ -529,7 +605,9 @@ def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, t
     if edits:
         el_pack.check(doc, edits)
     route = f"/wp-json/wp/v2/{ptype}s"
-    core = {k: v for k, v in body.items() if k != "slug"} if p.action == "stage" else dict(body)
+    item = desk.find(site["id"], pid) if p.action == "update" else None
+    asked = _asked(body, item) if p.action == "stage" or (item or {}).get("source_id") else {}
+    core = {k: v for k, v in body.items() if k != "slug" or not asked}
     result = None
     if p.action == "stage":
         staged = el_pack.stage(client, pid)
@@ -557,20 +635,22 @@ def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, t
         item = desk.create(site=site["id"], site_url=site["url"], kind="staged_edit", wp_type=ptype, wp_id=target,
                            title=_title(post), created_by=created_by, source_id=pid, link=post.get("link") or "",
                            live_status=post.get("status"), note=str(args.get("note") or ""))
+        desk.update(item["id"], live_state=_live_state(live), **asked)
         live_after = el_pack.read(client, pid)
         out.update(wp_id=target, source_id=pid, desk_item=item["id"], links=item["links"],
                    live_unchanged=live_after.hash == doc.hash and live_after.modified_gmt == doc.modified_gmt)
     else:
-        item = desk.find(site["id"], pid)
         if item is None:
-            item = desk.create(site=site["id"], site_url=site["url"], kind="new_page" if ptype == "page" else "new_post",
-                               wp_type=ptype, wp_id=pid, title=_title(post), created_by="person"
-                               if live.get("author") != (p.facts.get("user") or {}).get("id") else created_by,
-                               link=post.get("link") or "", live_status=post.get("status"))
+            item = _item_for(desk, site, ptype, post, f"new_{ptype}", "person"
+                             if live.get("author") != (p.facts.get("user") or {}).get("id") else created_by, live)
         elif item["state"] in ("changes_requested",):
             item = desk.move(item["id"], "revise", "hermes", str(args.get("note") or "revised"))
         elif args.get("note"):
             item = desk.note(item["id"], "hermes", str(args["note"]))
+        if asked:
+            desk.update(item["id"], **asked)
+        if core or edits or asked:
+            item = mark_changed(desk, item)
         out.update(wp_id=pid, status=post.get("status"), desk_item=item["id"], links=item["links"])
     out["elementor"] = {"edited": [f"{e['element_id']} {path}" for e in edits for path in e["set"]],
                         "hash": final.hash, "template": final.template, "read_back": bool(result) or None}
@@ -580,6 +660,8 @@ def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, t
                      f"a normalised URL): {', '.join(result['filtered'])}; wp_content get shows what it holds")
     if p.action == "stage" and staged.get("template"):
         notes.append(f"the copy keeps the page template {staged['template']}")
+    if asked:
+        notes += _review_gap(body)
     if notes:
         out["notes"] = notes
     out["next"] = f"run wp_proof with item={out.get('desk_item')} to render it at three widths"
@@ -608,6 +690,71 @@ def _raw(post: dict, key: str) -> str:
 
 def content_hash(text: str) -> str:
     return hashlib.sha256((text or "").encode()).hexdigest()[:12]
+
+
+TEXTS = ("title", "content", "excerpt")
+REFS = ("featured_media", "categories", "tags")
+
+
+def _ref(post: dict, key: str) -> Any:
+    value = post.get(key)
+    return sorted(value) if isinstance(value, list) else value or 0
+
+
+def _seo_of(post: dict) -> dict:
+    meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
+    return {k: v for k, v in meta.items() if k in SEO_META and v not in (None, "")}
+
+
+def _live_state(live: dict) -> dict:
+    """The live post when a copy of it is staged, kept on the desk item: apply writes only onto this state."""
+    return {"texts": content_hash(json.dumps([_raw(live, k) for k in TEXTS] + [_seo_of(live)], sort_keys=True)),
+            "refs": content_hash(json.dumps([_ref(live, k) for k in REFS] + [live.get("slug") or ""]))}
+
+
+def _moved(item: Optional[dict], copy: dict, live: dict, keys: tuple = ("texts", "refs")) -> bool:
+    """Whether someone changed the live post since the copy was staged. A copy staged before 0.7.2 holds no
+    state: a live post saved after it counts as changed."""
+    staged = (item or {}).get("live_state")
+    if staged:
+        now = _live_state(live)
+        return any(staged.get(k) != now[k] for k in keys)
+    made = min(str(t)[:19] for t in ((item or {}).get("created_at"), copy.get("modified_gmt")) if t)
+    return str(live.get("modified_gmt") or "")[:19] > made
+
+
+def _refuse_moved(what: str, source: int) -> None:
+    raise Refused("live_changed", f"the live post {source} was changed after {what} was staged, so applying the copy "
+                  "would undo that change. Nothing was sent. Stage the change again from the live post.")
+
+
+def _refuse_layout(client, site: dict, copy_id: int, source: int) -> None:
+    """Only the review screen in WordPress can put a copy's GeneratePress page layout on a live page."""
+    if not packs_mod.is_on(site, "generatepress"):
+        return
+    def layout(pid: int) -> dict:
+        try:
+            found = client.get("/wp-json/wpbruecke/v1/gp/inspect", post_id=pid)
+        except WPError as e:
+            if e.kind == "not_found":
+                return {}
+            raise
+        got = found.get("page_layout") if isinstance(found, dict) else None
+        return got if isinstance(got, dict) else {}
+    staged = layout(copy_id)
+    if staged and not staged.items() <= layout(source).items():
+        raise Refused("layout_on_review", f"copy {copy_id} also changes GeneratePress page layout settings, which only "
+                      "the WPBrücke Review screen in WordPress can apply; nothing was sent. The person clicks Apply "
+                      "there (the desk links it).")
+
+
+def _read_after(client, route: str, pid: int, written: dict) -> "tuple[dict, list]":
+    """The post after a write that WordPress accepted: read again, or its answer to the write when that read fails."""
+    try:
+        return client.get(f"{route}/{pid}", context="edit"), []
+    except WPError as e:
+        return written, [f"WordPress accepted the change, but reading post {pid} again failed ({e}). "
+                         "Look at the page, or run this again later."]
 
 
 def reading(post: dict) -> dict:
@@ -647,11 +794,23 @@ def publishing(client, desk: Desk, p: Plan, trace: Optional[dict] = None) -> dic
     if item is not None and item.get("kind") in ("staged_edit", "seo_fix"):
         raise Refused("staged_copy", f"{ptype} {pid} is a staged copy of a live post; use action=apply, which copies "
                       "it onto the live post")
+    meta = post.get("meta") if isinstance(post.get("meta"), dict) else {}
+    source = str(meta.get("_wpbruecke_source") or "0")
+    if source == "0" and item is None:
+        source = str((desk.find_discarded(p.site["id"], pid) or {}).get("source_id") or "0")
+    if source != "0":
+        raise Refused("staged_copy", f"{ptype} {pid} is a staged copy of the live {ptype} {source}, so publishing it "
+                      "would put a second page online. Nothing was sent. Stage the change again from the live "
+                      f"{ptype} and apply that copy. If it shall be a page of its own, the person can publish it in "
+                      "the WordPress editor.")
     body = {"status": "publish"} if p.action == "publish" else {"status": "future", "date": p.args["date"]}
-    client.post(f"{route}/{pid}", body)
-    after = reading(client.get(f"{route}/{pid}", context="edit"))
+    after_post, unread = _read_after(client, route, pid, client.post(f"{route}/{pid}", body))
+    after = reading(after_post)
     want = "publish" if p.action == "publish" else "future"
-    out = {"wp_id": pid, "read_back": after, "status": after["status"], "confirmed": after["status"] == want}
+    out = {"wp_id": pid, "read_back": after, "status": after["status"],
+           "confirmed": after["status"] == want and not unread}
+    if unread:
+        out["notes"] = unread
     if p.action == "schedule" and after["status"] == "publish":
         out["note"] = "WordPress published it at once: the date is not in the future in the site's time zone"
     if item is not None:
@@ -683,7 +842,27 @@ def _apply(client, desk: Desk, p: Plan, route: str, copy: dict, item: Optional[d
     if do_not_touch(p.site, copy):
         raise Refused("do_not_touch", f"{what} is on the site file's do-not-touch list; nothing was sent",
                       "memory.do_not_touch")
-    live = client.get(f"{route}/{source}", context="edit")
+    try:
+        live = client.get(f"{route}/{source}", context="edit")
+    except WPError as e:
+        if not is_gone(e):
+            raise
+        other = "page" if route.endswith("/posts") else "post"
+        try:
+            client.get(f"/wp-json/wp/v2/{other}s/{source}", context="edit")
+        except WPError as e2:
+            if not is_gone(e2):
+                raise
+        else:
+            raise Refused("live_type", f"the live post {source} is a {other} now and {what} is not. Nothing was sent. Stage the "
+                          f"change again from the live {other}")
+        raise Refused("live_gone", f"the live post {source} that {what} belongs to is no longer in WordPress. Nothing was "
+                      "sent. If the copy shall be a page of its own, the person can publish it in the WordPress editor.")
+    if live.get("status") == "trash":
+        raise Refused("live_gone", f"the live post {source} that {what} belongs to is in WordPress' trash. Nothing was sent. "
+                      "Restore it there first.")
+    if item is not None and item["kind"] not in STAGED:  # stored before the desk knew which live post it names
+        item = desk.update(item["id"], kind="staged_edit", source_id=source, source_by="wordpress")
     trace.update(wp_id=source, copy_id=copy.get("id"), label=_title(live) or live.get("slug"),
                  before_title=_title(live), after_title=_title(copy))
     if do_not_touch(p.site, live):
@@ -696,37 +875,114 @@ def _apply(client, desk: Desk, p: Plan, route: str, copy: dict, item: Optional[d
             return _elementor_apply(client, desk, p, route, copy, live, item, trace)
         except el_model.PackRefused as r:
             raise Refused(r.code, r.message) from None
-    body = {"title": _raw(copy, "title"), "content": _raw(copy, "content"), "excerpt": _raw(copy, "excerpt")}
-    if not builders.body_editable(builder) and body["content"] == _raw(live, "content"):
-        del body["content"]  # a builder page keeps its body; the copy only carries title, excerpt and SEO
-    else:
+    if _moved(item, copy, live):
+        _refuse_moved(what, source)
+    _refuse_layout(client, p.site, int(copy["id"]), source)
+    body: dict = {k: _raw(copy, k) for k in TEXTS if _raw(copy, k) != _raw(live, k)}
+    if "content" in body:
         _body_guard(p.site, live, body["content"], p.args, f"{p.args.get('type') or 'post'} {source}", p.facts)
-    seo = {k: v for k, v in meta.items() if k in SEO_META and v not in (None, "")}
+    notes: list = []
+    body.update(_changed_refs(item, copy, live, notes))
+    live_seo = _seo_of(live)
+    seo = {k: v for k, v in _seo_of(copy).items() if live_seo.get(k) != v}
     if seo:
         body["meta"] = seo
-    client.post(f"{route}/{source}", body)
-    after_post = client.get(f"{route}/{source}", context="edit")
+    after_post, unread = _read_after(client, route, source, client.post(f"{route}/{source}", body)) if body else (live, [])
+    notes += unread
     after = reading(after_post)
     trace.update(label=after.get("title") or trace.get("label"), after_title=after.get("title"))
+    landed, missing = _landed(body, live, after_post, notes)
     expected = content_hash(body["content"] if "content" in body else _raw(live, "content"))
     out = {"wp_id": source, "copy_id": copy.get("id"), "read_back": after, "status": after["status"],
-           "applied_fields": sorted(k for k in body if k != "meta") + [f"meta.{k}" for k in sorted(seo)],
-           "content_matches": after["content_hash"] == expected, "expected_content_hash": expected}
-    after_meta = after_post.get("meta") if isinstance(after_post.get("meta"), dict) else {}
+           "applied_fields": landed, "content_matches": after["content_hash"] == expected,
+           "expected_content_hash": expected, "copy_deleted": False, "confirmed": not (missing or unread)}
     if seo:
-        out["seo_matches"] = all(after_meta.get(k) == v for k, v in seo.items())
-    client.delete(f"{route}/{int(copy['id'])}", force="true")
-    from ..client import WPError as _WPError
-    try:
-        client.get(f"{route}/{int(copy['id'])}", context="edit", _fields="id,status")
-        out["copy_deleted"] = False
-    except _WPError as e:
-        out["copy_deleted"] = e.kind == "not_found" or e.status == 410
+        out["seo_matches"] = not any(m.startswith("meta.") for m in missing)
+    if missing:
+        out["not_applied"] = missing
+        notes.append(f"WordPress did not take {', '.join(missing)}. The draft copy {copy['id']} is kept, so nothing is lost")
+    if out["confirmed"]:
+        out["copy_deleted"] = _delete_copy(client, route, int(copy["id"]))
+        if not out["copy_deleted"]:
+            notes.append(f"the change is live, but the draft copy {copy['id']} is still in WordPress; delete it there")
+        if item is not None:
+            item = desk.mark_applied(item["id"])
+    elif item is not None:
+        item = desk.update(item["id"], live_state=_live_state(after_post))  # this apply moved it; a second one may run
     if item is not None:
-        item = desk.mark_applied(item["id"])
         out.update(desk_item=item["id"], desk_state=item["state"])
-    out["confirmed"] = bool(out["content_matches"] and out["copy_deleted"])
+    if notes:
+        out["notes"] = notes
     return out
+
+
+def _changed_refs(item: Optional[dict], copy: dict, live: dict, notes: Optional[list] = None,
+                  elementor: bool = False) -> dict:
+    """Featured image, categories, tags and address, where the staged copy differs from ``live``. A term leaves the
+    live post only when the staging asked for a list without it. An Elementor copy never held the live terms."""
+    asked, kept = (item or {}).get("terms") or {}, []
+    body = {k: copy[k] for k in REFS if k in copy and k in live and _ref(copy, k) != _ref(live, k)}
+    for tax in ("categories", "tags"):
+        if tax not in body:
+            continue
+        have, want = set(live[tax] or []), set(copy[tax] or [])
+        stay = have - want if tax not in asked else (have - want) & set(asked[tax])
+        if want | stay == have or (elementor and tax not in asked):
+            del body[tax]
+        else:
+            body[tax] = sorted(want | stay)
+        if stay and not elementor:
+            kept.append(f"{tax} {', '.join(map(str, sorted(stay)))}")
+    slug, typed = (item or {}).get("slug"), copy.get("slug")
+    if slug and slug != live.get("slug"):
+        body["slug"] = slug
+    if notes is not None:
+        if kept:
+            notes.append(f"the copy does not hold the live post's {' and '.join(kept)} (ids), but nobody asked here to take "
+                         "them off, so they stay. Take them off in WordPress if they should go")
+        if typed and not slug and not _same_address(typed, live.get("slug")):
+            notes.append(f"the copy holds the address {typed}, which was not asked for here, so the live address stays. "
+                         "Change it on the live post in WordPress if it should be this one")
+    return body
+
+
+# Letters WordPress spells with others and Unicode does not take apart.
+_LETTERS = str.maketrans({"ł": "l", "ø": "o", "æ": "ae", "œ": "oe", "đ": "d", "ð": "d", "þ": "th", "ı": "i", "ħ": "h", "ŧ": "t"})
+
+
+def _same_address(asked: Any, held: Any) -> bool:
+    """Whether WordPress' spelling of the address ``asked`` can be ``held``: about-us for "About Us"."""
+    def spellings(text: Any) -> set:
+        # WordPress cuts a long address, sometimes inside a character; the halves are no letters and fall away.
+        text = unquote(str(text or ""), errors="replace").casefold().translate(_LETTERS)
+        plain = unicodedata.normalize("NFKD", text)
+        return {"".join(c for c in t if c.isalnum()) for t in (plain, text.translate({228: "ae", 246: "oe", 252: "ue"}))}
+    cut = len(str(held or "").encode()) >= 180  # WordPress keeps 200 bytes
+    return bool(spellings(asked) & spellings(held)) or (cut and any(
+        a.startswith(h) for a in spellings(asked) for h in spellings(held)))
+
+
+def _landed(sent: dict, before: dict, after: dict, notes: list) -> "tuple[list, list]":
+    """The sent fields that ``after`` holds, and the others. WordPress may spell an address its own way: noted."""
+    checks = {k: _raw(after, k) == sent[k] for k in TEXTS if k in sent}
+    checks.update({k: _ref(after, k) == _ref(sent, k) for k in REFS if k in sent})
+    if "slug" in sent:
+        checks["slug"] = bool(after.get("slug")) and (after["slug"] != before.get("slug")
+                                                       or _same_address(sent["slug"], after["slug"]))
+        if checks["slug"] and after["slug"] != sent["slug"]:
+            notes.append(f"WordPress made the address {after['slug']} instead of {sent['slug']}")
+    seo = _seo_of(after)
+    checks.update({f"meta.{k}": seo.get(k) == v for k, v in sorted((sent.get("meta") or {}).items())})
+    return [k for k, ok in checks.items() if ok], [k for k, ok in checks.items() if not ok]
+
+
+def _delete_copy(client, route: str, copy_id: int) -> bool:
+    try:
+        client.delete(f"{route}/{copy_id}", force="true")
+        client.get(f"{route}/{copy_id}", context="edit", _fields="id,status")
+    except WPError as e:
+        return e.kind == "not_found" or e.status == 410
+    return False
 
 
 def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: dict, item: Optional[dict],
@@ -738,9 +994,29 @@ def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: 
     why = el_pack.untested(copy_doc)
     if why:
         raise Refused("elementor_untested", f"{why}. Nothing was sent.")
+    if _changed_refs(item, copy, live, elementor=True) and _moved(item, copy, live, keys=("refs",)):
+        _refuse_moved(f"the copy {copy_id}", source)
+    _refuse_layout(client, p.site, copy_id, source)
     res = el_pack.apply(client, copy_id)
-    live_doc = el_pack.read(client, source)
-    after_post = client.get(f"{route}/{source}", context="edit")
+    notes: list = []
+    try:
+        live_doc = el_pack.read(client, source)
+        after_post = client.get(f"{route}/{source}", context="edit")
+        rest = _changed_refs(item, copy, after_post, notes, elementor=True)  # the connector's apply leaves these
+        if rest:
+            before, after_post = after_post, client.post(f"{route}/{source}", rest)
+    except (el_model.PackRefused, WPError) as e:
+        note = (f"the Elementor copy {copy_id} is applied, but WordPress did not answer afterwards ({e}). Look at the live "
+                "page; the copy is in WordPress' trash")
+        if item is not None:
+            item = desk.mark_applied(item["id"])
+        return {"wp_id": source, "copy_id": copy_id, "applied_fields": ["elementor", "excerpt", "title"],
+                "confirmed": False, "notes": [note],
+                **({"desk_item": item["id"], "desk_state": item["state"]} if item is not None else {})}
+    landed, missing = _landed(rest, before, after_post, notes) if rest else ([], [])
+    if missing:
+        notes.append(f"WordPress did not take {', '.join(missing)}; the copy is in WordPress' trash, so set it on the live "
+                     "page by hand")
     after = reading(after_post)
     trace.update(label=after.get("title") or trace.get("label"), after_title=after.get("title"))
     try:
@@ -748,7 +1024,7 @@ def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: 
     except WPError as e:
         gone = e.kind == "not_found" or e.status == 410
     out = {"wp_id": source, "copy_id": copy_id, "read_back": after, "status": after["status"],
-           "applied_fields": ["elementor", "excerpt", "title"], "content_matches": live_doc.hash == copy_doc.hash,
+           "applied_fields": ["elementor", "excerpt", "title", *landed], "content_matches": live_doc.hash == copy_doc.hash,
            "expected_content_hash": copy_doc.hash[:12], "elementor": {"hash": live_doc.hash,
                                                                       "template": live_doc.template,
                                                                       "live_keys_removed": res.get("live_keys_removed") or []},
@@ -756,7 +1032,11 @@ def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: 
     if item is not None:
         item = desk.mark_applied(item["id"])
         out.update(desk_item=item["id"], desk_state=item["state"])
-    out["confirmed"] = bool(res.get("applied") and out["content_matches"] and gone)
+    if missing:
+        out["not_applied"] = missing
+    if notes:
+        out["notes"] = notes
+    out["confirmed"] = bool(res.get("applied") and out["content_matches"] and gone and not missing)
     return out
 
 
@@ -858,7 +1138,7 @@ def log_summary(action: str, args: dict, out: dict, trace: dict, result: str) ->
     if action == "schedule":
         return f"scheduled {what} for {args.get('date')}; WordPress reads it back as {out.get('status')}"
     if action == "apply":
-        applied = ", ".join(out.get("applied_fields") or [])
+        applied = ", ".join(out.get("applied_fields") or ["nothing new"])
         return (f"applied draft copy {trace.get('copy_id')} onto the live {what} ({applied}){title_move}; "
                 f"copy deleted: {'yes' if out.get('copy_deleted') else 'no'}")
     return f"{action} {what}"

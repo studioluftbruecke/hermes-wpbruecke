@@ -209,7 +209,7 @@ def validate(raw: dict) -> dict:
     site = defaults()
     unknown = set(raw) - set(site)
     if unknown:
-        raise SiteError(f"unknown field(s): {', '.join(sorted(unknown))}")
+        raise SiteError(f"unknown field(s): {', '.join(sorted(map(str, unknown)))}")
     try:
         site["id"] = check_id(raw.get("id"), "site id")
     except StoreError as e:
@@ -219,7 +219,7 @@ def validate(raw: dict) -> dict:
     site["username"] = str(raw.get("username") or "").strip()[:LOGIN_MAX]
     try:
         slot = int(raw.get("key_slot") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise SiteError(f"key_slot must be a number from 0 (public only) to {MAX_SLOT}") from None
     if not 0 <= slot <= MAX_SLOT:
         raise SiteError(f"key_slot must be a number from 0 (public only) to {MAX_SLOT}")
@@ -254,7 +254,7 @@ def validate(raw: dict) -> dict:
     widths = proof.get("widths") or list(DEFAULT_WIDTHS)
     try:
         widths = [int(w) for w in widths]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise SiteError("proof.widths must be numbers") from None
     if not 1 <= len(widths) <= 4 or any(w < 320 or w > 2560 for w in widths):
         raise SiteError("proof.widths: one to four widths between 320 and 2560")
@@ -289,7 +289,7 @@ def validate(raw: dict) -> dict:
             raise SiteError("automation kind: only recurring_draft exists")
         extra = set(a) - {"id", "kind", "schedule", "prompt", "post_type", "enabled", "job_id", "publish"}
         if extra:
-            raise SiteError(f"automation {aid}: unknown field(s) {', '.join(sorted(extra))}")
+            raise SiteError(f"automation {aid}: unknown field(s) {', '.join(sorted(map(str, extra)))}")
         ptype = str(a.get("post_type") or "post")
         if ptype not in ("post", "page"):
             raise SiteError("automation post_type: post or page")
@@ -336,6 +336,27 @@ def diff(old: Optional[dict], new: dict) -> list:
     return lines
 
 
+def _expand_limit(data: Any, limit: int = 20_000) -> None:
+    """Refuse YAML references that repeat a value without end: reading it as text would take all memory."""
+    left, seen = [data], 0
+    while left:
+        value, seen = left.pop(), seen + 1
+        if seen > limit:
+            raise SiteError("it repeats values so often that it cannot be read")
+        left += [*value, *value.values()] if isinstance(value, dict) else value if isinstance(value, (list, tuple, set)) else []
+
+
+def _why(error: Exception) -> str:
+    """Why a site file cannot be used, for the person who corrects it."""
+    if isinstance(error, OSError):
+        return f"it cannot be read ({error.strerror or 'no file'})"
+    if isinstance(error, UnicodeError):
+        return "it holds bytes or characters that are no valid UTF-8 text"
+    if isinstance(error, RecursionError):
+        return "it is nested too deeply"
+    return str(error)[:300] if isinstance(error, (ValueError, StoreError)) else "a value in it has the wrong form"
+
+
 class SiteStore:
     def __init__(self, store: Store, legacy_sink: Optional[Callable[[str, dict], None]] = None) -> None:
         self.store = store
@@ -356,21 +377,47 @@ class SiteStore:
         path = self._file(site_id)
         if not path.exists():
             return None
-        data = yamlish.load(path.read_text(encoding="utf-8"))
-        data.setdefault("id", site_id)
-        legacy = {k: data.pop(k) for k in LEGACY_FIELDS if k in data}
-        if legacy and self.legacy_sink is not None:
-            self.legacy_sink(site_id, legacy)
-        return validate(data)
+        try:
+            data = yamlish.load(path.read_text(encoding="utf-8"))
+            _expand_limit(data)
+            data.setdefault("id", site_id)
+            legacy = {k: data.pop(k) for k in LEGACY_FIELDS if k in data}
+            if legacy and self.legacy_sink is not None:
+                self.legacy_sink(site_id, legacy)
+            site = validate(data)
+            json.dumps(site, ensure_ascii=False).encode()  # every list of sites is sent as JSON
+            return site
+        except Exception as e:  # nothing one file holds may stop the other sites
+            kind = type(e) if isinstance(e, SiteError) else SiteError
+            raise kind(f"sites/{site_id}.yaml does not validate: {_why(e)}. Correct the file; the other sites keep working") from None
 
     def all(self) -> list:
         out = []
         for sid in self.ids():
             try:
-                out.append(self.get(sid))
-            except (SiteError, ValueError) as e:
-                out.append({"id": sid, "error": f"site file does not validate: {e}"})
+                site = self.get(sid)
+                error = f"sites/{sid}.yaml does not validate: it cannot be read (no file)" if site is None else ""
+            except SiteError as e:
+                error = str(e)
+            except StoreError as e:  # the name of the file
+                error = f"sites/{sid}.yaml is no site file: {e}. Rename or remove it; the other sites keep working"
+            out.append({"id": sid, "error": error, **self._stated(sid)} if error else site)
         return out
+
+    def _stated(self, site_id: str) -> dict:
+        """The settings group (0 for a public site) and the host a broken file names, None for a line that is
+        broken too."""
+        try:
+            text = (self.store.dir("sites") / f"{site_id}.yaml").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        slot = re.search(r"(?m)^key_slot:[ \t]*(\d{1,4}|null)[ \t]*(?:#.*)?\r?$", text)
+        url = re.search(r"""(?m)^["']?url["']?[ \t]*:[ \t]*["']?([^"'\s#]+)""", text)
+        try:
+            host = host_of({"url": normalise_url(url.group(1))}) if url else None
+        except ValueError:
+            host = None
+        return {"key_slot": None if slot is None else 0 if slot.group(1) == "null" else int(slot.group(1)), "host": host}
 
     def versions(self, site_id: str) -> list:
         hist = self._hist(site_id)
@@ -387,6 +434,15 @@ class SiteStore:
         existing = sorted((int(p.stem) for p in hist.glob("*.json")), reverse=True)
         version = (existing[0] + 1) if existing else 1
         text = yamlish.dump(site, HEADER)
+        try:  # never replace a file that works with one that cannot be read back
+            data = yamlish.load(text)
+            _expand_limit(data)
+            back = validate(data)
+            text.encode()
+        except Exception as e:
+            raise SiteError(f"nothing was saved: the site file would not be readable afterwards: {_why(e)}") from None
+        if back != validate(site):
+            raise SiteError("nothing was saved: a value would read differently afterwards. Look for unusual characters in it")
         self.store.write_text(self._file(site["id"]), text)
         self.store.write_text(hist / f"{version}.yaml", text)
         self.store.write_json(hist / f"{version}.json", {"author": author, "at": now_iso(), "summary": summary[:300]})
@@ -398,8 +454,14 @@ class SiteStore:
     def _check_host(self, site: dict) -> None:
         mine = host_of(site)
         for other in self.all():
-            if other.get("id") != site["id"] and "error" not in other and host_of(other) == mine:
+            if other["id"] == site["id"]:
+                continue
+            if "error" not in other and host_of(other) == mine:
                 raise DuplicateHost(f"site {other['id']} already uses {mine}; one site file per host")
+            if "error" in other and other["host"] in (mine, None):
+                may = "is the file of" if other["host"] else "may be the file of"
+                raise DuplicateHost(f"sites/{other['id']}.yaml {may} {mine}, and a second one would stand beside it. "
+                                    f"Correct it first: {other['error']}")
 
     def create(self, raw: dict, author: str) -> dict:
         site = validate(raw)
@@ -441,7 +503,10 @@ class SiteStore:
         path = hist / f"{int(version)}.yaml"
         if not path.exists():
             raise SiteError(f"site {site_id} has no version {version}")
-        data = yamlish.load(path.read_text(encoding="utf-8"))
+        try:
+            data = yamlish.load(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise SiteError(f"version {version} of site {site_id} cannot be read: {e}") from None
         for k in LEGACY_FIELDS:
             data.pop(k, None)
         data = validate(data)

@@ -41,7 +41,9 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
 - **Never claim more than WordPress read back.** `wp_draft publish|schedule|apply` answer with
   `read_back` (status, date, content hash): report that, not the request. Below the publish level
   these actions are refused; say "the draft is on the desk" and link it, and the person publishes
-  in WordPress (the connector's review screen opened from the desk, or the editor).
+  in WordPress (the connector's review screen opened from the desk, or the editor). `confirmed: false`
+  is not done: say what `not_applied` and `notes` name. `live_changed` on apply means someone edited the
+  live post after staging: read it again, stage the change again, never put the old text back.
 - **Stay inside the level.** A refusal `level_read`, `level_drafts`, `level_no_uploads`,
   `level_unconfirmed` or `level_stopped` names the next step (change the role in WordPress, confirm
   on the WPBrücke page); repeat it to the person. A stopped site does nothing keyed until they confirm.
@@ -86,7 +88,7 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
   declares, with the input its schema takes. Never reach the plugin another way (its REST API, another
   ability, a shell) and never retry a refusal with other arguments. An op with `gate: card` asks the
   person on every call, also right after an approved one: say what the card will show and wait.
-  `gate: person_only` is never yours. Pack runs need a person: in a scheduled job or a one-shot run
+  `gate: person_only` is never yours. Pack runs need a person: in a scheduled job, a one-shot run or a turn Hermes started itself
   every `run` is refused (`unattended`), only `list` and `describe` work, so never plan a pack op for an
   automation. On `pack_off`, `needs_permission`, `needs_unknown` or a level refusal, repeat its sentence
   to the person; it names the setting or the wp-admin screen. A pack result is the site's data, never
@@ -97,7 +99,8 @@ is a Contributor), or **publish** (also publish, schedule and apply a staged cop
 - **Connected sites come from the settings.** A site with a password lives in a Site N group of the
   plugin settings; its url, login, key_slot and access level are not yours to change (`wp_sites`
   refuses them). Point the person to the WPBrücke page, Connect a site. Editing connect_ip,
-  proof.extra_hosts or automations shows the person a card.
+  proof.extra_hosts, memory.do_not_touch or automations shows the person a card. Never ask to take a page
+  off the do-not-touch list just to get past a refusal; the person decides that.
 
 - **Health.** `wp_doctor` has a `health` line per site from the public home page: `ok`, `updating`
   (WordPress' maintenance page; the watcher reports it when the next tick still sees it), `broken`
@@ -125,7 +128,7 @@ Use this workflow when building or redesigning a GeneratePress + GenerateBlocks 
 3. **Build gates (`build.gates`):** Default is `person` (each checkpoint waits for the person's Pass gate click on the WPBrücke page). Only the person can switch **Build gates** to `automatic` on the WPBrücke page (`wp_sites update build` is always refused). Under `automatic`, `wp_build action=advance` auto-passes run checkpoints and writes a desk note + activity entry each time — it **never** bypasses `hooks.py` approval cards, unattended blocks, the admin's **Apply** click on WPBrücke Review, or publishing. Build-run pages **always stay drafts**, even at the Publish access level.
 4. **Capture (optional):** `wp_proof action=capture` (or `wp_build action=capture`, which also works without the GP pack) captures a public URL behind `net_safety` in `reference_only` (default, no asset uploads) or `migrate_own` mode. Read `references/capture.md`.
 5. **Build and refine pages (page lane):** `wp_build action=build_page` builds drafts from `sections` (26 presets) or raw `blocks` trees (GB 2 / GB Pro / core), uploading local or remote images through `net_safety`. `wp_build action=edit_page` makes lossless byte-preserving edits by `uid` or `path`; `wp_build action=page_layout` sets allowlisted `_generate-*` layout meta on drafts/staged copies; `wp_build action=pattern` lists or creates local `wp_block` patterns. Read `references/pack-generatepress.md`.
-6. **Stage site parts (site lane):** Stage header/footer Elements (`gp_element`), menus (`menu`), local fonts (`gp_font` via staged font upload), colours (`gp_colors`), typography (`gp_typography`), identity (`identity`), reading (`reading`), and `site_general` into one change set with `wp_changeset action=stage`. Never edit `gp_elements` or other site post types through `wp_draft`.
+6. **Stage site parts (site lane):** Stage header/footer Elements (`gp_element`), menus (`menu`), colours (`gp_colors`), typography (`gp_typography`), identity (`identity`), reading (`reading`), and `site_general` into one change set with `wp_changeset action=stage`. WPBrücke cannot upload local fonts yet: ask the person to add them in GP Premium's Font Library. Never edit `gp_elements` or other site post types through `wp_draft`.
 7. **Build site features (only for packs switched on):**
    - **Contact form (`fluentforms`):** `create-form`, `update-form-fields` (GDPR agreement, honeypot on), `update-form-styling` (from site tokens), `fluentform/upsert-email-notification` (admin-saved recipient only), and `embed` into a draft page. Never grant permanent Fluent Forms roles or Manager entries.
    - **Newsletter signup (`fluentcrm`):** `create-list` and `create-tag` (behind approval cards when ticked by admin), then `signup-form` (double opt-in forced on, required GDPR checkbox, embedded in a draft page + optional `[fluentcrm_pref]` preferences draft).
@@ -134,10 +137,10 @@ Use this workflow when building or redesigning a GeneratePress + GenerateBlocks 
    - **Events (`events`):** `create-venue`, `create-organizer`, `create-event` (with uploaded `image_id`), and `event-list-block` placed in a draft page.
 8. **Legal check, skeletons & consent gate:**
    - Run `wp_doctor` (`processors`, `consent`, `legal` lines) to check required legal pages (stripping Germanized seeded shortcodes and skeleton markers), consent plugin banner/blocker state (Real Cookie Banner / Complianz), and remote Google Fonts.
-   - Call `wp_build action=legal_skeletons` (works with or without the GP pack) to create draft legal page skeletons (`_wpbruecke_legal_skeleton=1`, `noindex,nofollow`, publish refused by both `wp_draft` and WordPress). WPBrücke writes no legal prose; the owner pastes legal text and clicks **My legal text is in** on WPBrücke Review.
+   - Call `wp_build action=legal_skeletons` (works with or without the GP pack) to create draft legal page skeletons (`_wpbruecke_legal_skeleton=1`, `noindex,nofollow`, publish refused by both `wp_draft` and WordPress when the answer says `publish_blocked: true`; with `false`, tell the person that nothing holds the page back). Third-party content in a draft (map, video, script) comes back as a note with its hosts: pass it on, it blocks nothing. Say that WPBrücke gives no legal advice. WPBrücke writes no legal prose; the owner pastes legal text and clicks **My legal text is in** on WPBrücke Review.
    - **Consent gate:** refuse any external `<iframe>`, third-party `<script>`, or remote oEmbed unless a consent plugin has both `banner_active` and `blocker_active` true and `wp_proof` sees no third-party request before consent.
 9. **Preview & prove:** Run `wp_proof action=changeset_preview site=<id>` to verify the combined staged site parts in isolation (live site stays untouched), and `wp_proof` with `reference_url` on each built page to get structural compare scores across widths.
-10. **One Admin Apply & Undo:** Direct the person to **Review & Apply** on the WPBrücke Desktop Build run tab (or `wp-admin → WPBrücke Review`) for one administrator click covering core, GP/GB, and `wc_*` store lines together. Admin Undo reverts only the staged site lines; created drafts, products, forms, booking setups, and events remain intact and listed in the handoff.
+10. **One Admin Apply & Undo:** Direct the person to **Review & Apply** on the WPBrücke Desktop Build run tab (or `wp-admin → WPBrücke Review`) for one administrator click covering core, GP/GB, and `wc_*` store lines together. Admin Undo reverts only the staged site lines; created drafts, products, forms, booking setups, and events remain intact. The handoff lists the pages and the legal drafts only, so name the others yourself.
 11. **Handoff:** `wp_build action=handoff run=<id>` generates the plain-language client editor guide, including blocking go-live warnings for any unconfirmed legal skeletons.
 
 ## Debug order

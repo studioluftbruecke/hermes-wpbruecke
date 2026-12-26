@@ -9,6 +9,7 @@ broken install fails at load. Secrets are read at call time through Hermes' secr
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
@@ -349,7 +350,9 @@ def _decide_sites(rt, args: dict, run) -> dict:
         preview = "\n".join(f"{k}: {v}" for k, v in (args.get("fields") or {}).items())
     else:
         preview = f"{args.get('action')} the whole site file" + (f" (version {args.get('version')})" if args.get("version") else "")
-    return {"verdict": "card", "rule_key": f"wpbruecke:wp_sites:{site}",
+    # The exact change is part of the key: "allow for this session" must not cover another one.
+    change = hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    return {"verdict": "card", "rule_key": f"wpbruecke:wp_sites:{site}:{change}",
             "message": (f"This changes WPBrücke's rules for site {site} ({', '.join(touched)}):\n{preview}\n"
                         "These fields decide what Hermes can do on the site.")}
 

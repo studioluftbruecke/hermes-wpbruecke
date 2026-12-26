@@ -705,7 +705,7 @@ function wpbruecke_kind_menu_describe( $op ) {
 function wpbruecke_kind_menu_sync_item_meta( $item_id, $meta ) {
 	foreach ( wpbruecke_kind_menu_allowed_meta() as $mk ) {
 		if ( array_key_exists( $mk, $meta ) && '' !== $meta[ $mk ] && false !== $meta[ $mk ] && 0 !== $meta[ $mk ] ) {
-			update_post_meta( $item_id, $mk, $meta[ $mk ] );
+			update_post_meta( $item_id, $mk, wp_slash( $meta[ $mk ] ) );
 		} else {
 			delete_post_meta( $item_id, $mk );
 		}
@@ -727,14 +727,14 @@ function wpbruecke_kind_menu_apply( $op ) {
 	if ( $existed ) {
 		$term_id = (int) $before['term_id'];
 		if ( $before['name'] !== $val['name'] ) {
-			wp_update_nav_menu_object( $term_id, array( 'menu-name' => $val['name'] ) );
+			wp_update_nav_menu_object( $term_id, array( 'menu-name' => wp_slash( $val['name'] ) ) );
 		}
 		$existing_ids = array();
 		foreach ( $before['items'] as $bit ) {
 			$existing_ids[] = (int) $bit['db_id'];
 		}
 	} else {
-		$term_id = wp_create_nav_menu( $val['name'] );
+		$term_id = wp_create_nav_menu( wp_slash( $val['name'] ) );
 		if ( is_wp_error( $term_id ) ) {
 			return $term_id;
 		}
@@ -765,7 +765,7 @@ function wpbruecke_kind_menu_apply( $op ) {
 			'menu-item-position'    => $pos,
 			'menu-item-status'      => 'publish',
 		);
-		$item_id = wp_update_nav_menu_item( $term_id, $reuse_id, $args );
+		$item_id = wp_update_nav_menu_item( $term_id, $reuse_id, wp_slash( $args ) );
 		if ( is_wp_error( $item_id ) ) {
 			return $item_id;
 		}
@@ -822,7 +822,7 @@ function wpbruecke_kind_menu_undo( $op, $snapshot ) {
 		);
 	}
 	$term_id = (int) $before['term_id'];
-	wp_update_nav_menu_object( $term_id, array( 'menu-name' => $before['name'] ) );
+	wp_update_nav_menu_object( $term_id, array( 'menu-name' => wp_slash( $before['name'] ) ) );
 	$current_items = wp_get_nav_menu_items( $term_id );
 	$current_ids   = array();
 	if ( is_array( $current_items ) ) {
@@ -844,20 +844,22 @@ function wpbruecke_kind_menu_undo( $op, $snapshot ) {
 		$item_id = wp_update_nav_menu_item(
 			$term_id,
 			$target_id,
-			array(
-				'menu-item-title'       => $bit['title'],
-				'menu-item-type'        => $bit['type'],
-				'menu-item-object'      => $bit['object'],
-				'menu-item-object-id'   => (int) $bit['object_id'],
-				'menu-item-url'         => $bit['url'],
-				'menu-item-target'      => $bit['target'],
-				'menu-item-classes'     => implode( ' ', (array) $bit['classes'] ),
-				'menu-item-attr-title'  => $bit['attr_title'],
-				'menu-item-description' => $bit['description'],
-				'menu-item-xfn'         => $bit['xfn'],
-				'menu-item-parent-id'   => $parent_id,
-				'menu-item-position'    => $pos,
-				'menu-item-status'      => 'publish',
+			wp_slash(
+				array(
+					'menu-item-title'       => $bit['title'],
+					'menu-item-type'        => $bit['type'],
+					'menu-item-object'      => $bit['object'],
+					'menu-item-object-id'   => (int) $bit['object_id'],
+					'menu-item-url'         => $bit['url'],
+					'menu-item-target'      => $bit['target'],
+					'menu-item-classes'     => implode( ' ', (array) $bit['classes'] ),
+					'menu-item-attr-title'  => $bit['attr_title'],
+					'menu-item-description' => $bit['description'],
+					'menu-item-xfn'         => $bit['xfn'],
+					'menu-item-parent-id'   => $parent_id,
+					'menu-item-position'    => $pos,
+					'menu-item-status'      => 'publish',
+				)
 			)
 		);
 		if ( ! is_wp_error( $item_id ) ) {

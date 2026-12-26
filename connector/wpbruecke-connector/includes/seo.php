@@ -37,6 +37,39 @@ function wpbruecke_meta_auth( $allowed, $meta_key, $post_id ) {
 }
 
 /**
+ * Meta auth of the link from a staged copy to its live post: set once, by whoever makes the copy. The person who
+ * applies the copy has seen which post it changes, so nobody may point it at another one later.
+ *
+ * @param bool   $allowed  Unused.
+ * @param string $meta_key Meta key.
+ * @param int    $post_id  Post ID.
+ * @return bool
+ */
+function wpbruecke_source_auth( $allowed, $meta_key, $post_id ) {
+	$stored = wpbruecke_stored_meta( (int) $post_id );
+	return empty( $stored[ $meta_key ][0] ) && wpbruecke_meta_auth( $allowed, $meta_key, $post_id );
+}
+
+/**
+ * The meta rows of a post as they are stored, read from the database. get_post_meta() goes through filters, and
+ * plugins answer differently there in wp-admin, over REST and on the site; some also write that answer into the
+ * object cache, where update_meta_cache() finds it.
+ *
+ * @param int $post_id Post ID.
+ * @return array<string,string[]> Raw values, arrays serialized.
+ */
+function wpbruecke_stored_meta( $post_id ) {
+	global $wpdb;
+	$meta = array();
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the cache is what must not answer here.
+	$rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id = %d ORDER BY meta_id ASC", (int) $post_id ) );
+	foreach ( (array) $rows as $row ) {
+		$meta[ $row->meta_key ][] = (string) $row->meta_value;
+	}
+	return $meta;
+}
+
+/**
  * The description meta key of each supported SEO plugin.
  *
  * @return array<string,string>
@@ -86,7 +119,7 @@ function wpbruecke_register_meta() {
 		'default'           => 0,
 		'show_in_rest'      => true,
 		'sanitize_callback' => 'absint',
-		'auth_callback'     => 'wpbruecke_meta_auth',
+		'auth_callback'     => 'wpbruecke_source_auth',
 		'description'       => 'The live post a draft copy changes.',
 	);
 	$applied = array(

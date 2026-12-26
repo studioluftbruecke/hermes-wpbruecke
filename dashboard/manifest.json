@@ -3,7 +3,7 @@
   "label": "WPBrücke",
   "description": "Backend routes for the WPBrücke page: overview, sites, review desk, proof and SEO jobs, build runs",
   "icon": "Globe",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "tab": {
     "path": "/wpbruecke",
     "hidden": true

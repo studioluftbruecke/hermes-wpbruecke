@@ -145,7 +145,7 @@ def test_review_screen_apply_keeps_the_canvas_template(editor, admin, pages):
     assert cookies, "the person logs in through wp-login.php"
     status, _, body = hs.http("GET", f"/wp-admin/admin.php?page=wpbruecke-review&post={copy}", cookies=cookies)
     screen = body.decode("utf-8", "replace")
-    assert status == 200 and "Elementor layout" in screen
+    assert status == 200 and 'value="wpbruecke_review_apply"' in screen
     forms = re.findall(r'<form[^>]*admin-post\.php[^>]*>(.*?)</form>', screen, re.S)
     form = next(f for f in forms if 'value="wpbruecke_review_apply"' in f)
     fields = dict(re.findall(r'<input type="hidden" (?:id="[^"]*" )?name="([^"]+)" value="([^"]*)"', form))

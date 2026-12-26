@@ -507,7 +507,11 @@ function wpbruecke_migrate_staged_brand() {
 		);
 	}
 	if ( ! empty( $ops ) && function_exists( 'wpbruecke_changeset_stage' ) && wpbruecke_is_generatepress() ) {
-		wpbruecke_changeset_stage( $ops );
+		$staged = wpbruecke_changeset_stage( $ops );
+		if ( is_wp_error( $staged ) && 'wpbruecke_busy' === $staged->get_error_code() ) {
+			$running = false;
+			return;
+		}
 	}
 	delete_option( 'wpbruecke_staged_brand' );
 	$running = false;
@@ -615,28 +619,6 @@ function wpbruecke_gp_brand_get() {
 		'staged'        => wpbruecke_staged_brand(),
 		'review_url'    => wpbruecke_review_url(),
 	);
-}
-
-/**
- * Backwards-compatible brand apply helper: applies staged gp_colors / gp_typography lines.
- *
- * @return array|WP_Error
- */
-function wpbruecke_apply_staged_brand() {
-	if ( ! wpbruecke_is_generatepress() ) {
-		return new WP_Error( 'wpbruecke_not_generatepress', __( 'The active theme is not GeneratePress; the staged brand was not applied.', 'wpbruecke-connector' ) );
-	}
-	$store = wpbruecke_changeset_load();
-	$ids   = array();
-	foreach ( $store['ops'] as $op ) {
-		if ( 'staged' === $op['state'] && in_array( $op['kind'], array( 'gp_colors', 'gp_typography' ), true ) ) {
-			$ids[] = $op['id'];
-		}
-	}
-	if ( empty( $ids ) ) {
-		return new WP_Error( 'wpbruecke_nothing_staged', __( 'No staged brand lines to apply.', 'wpbruecke-connector' ) );
-	}
-	return wpbruecke_changeset_apply( $ids );
 }
 
 /**

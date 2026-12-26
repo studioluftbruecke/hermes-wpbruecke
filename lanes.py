@@ -4,8 +4,9 @@ Three lanes:
 - **click**: the person on the page (routes); WordPress' own login does publishing on the review screen.
 - **agent**: an attended chat turn; writes within the site's access level run without a card (plan D6);
   guarded site-file fields still ask (hooks.py).
-- **unattended**: cron, webhook, msgraph_webhook, api_server, single-query ``chat -q`` / ``-z``, and a
-  plugin host that cannot tell (fail closed). Reads, proofs and the digest run; writes are refused
+- **unattended**: cron, webhook, msgraph_webhook, api_server, single-query ``chat -q`` / ``-z``, a turn
+  Hermes started itself (a finished background job or delegation, a Kanban card), and a plugin host
+  that cannot tell (fail closed). Reads, proofs and the digest run; writes are refused
   before any request, except one thing: a **recurring-draft automation** the person wrote in a site
   file. Its Hermes cron job is named ``wpbruecke:<site>:<automation id>``; inside that cron run, and
   only there, ``wp_draft`` may create drafts (and upload their images) on that one site at the drafts
@@ -59,6 +60,26 @@ def _ctx_call(ctx: Any, name: str) -> Any:
         return None
 
 
+def _turn_origin(ctx: Any) -> str:
+    """What made Hermes start this turn by itself; "" for a person's turn and on a Hermes that cannot say.
+
+    ``ctx.turn_origin()`` answers None in every subagent, so the turn it works for is asked too, as Hermes'
+    own approval rule does. The plugin host has no bound turn: a subagent is not recognised there."""
+    if not hasattr(ctx, "turn_origin"):
+        return ""
+    try:
+        origin = ctx.turn_origin()
+        if origin is None:
+            try:
+                from gateway.session_context import bound_turn_origin
+            except ImportError:  # private to Hermes, may move
+                return ""
+            origin = bound_turn_origin()
+    except Exception:
+        return "unknown"
+    return "" if origin is None else str(origin) or "unknown"
+
+
 @dataclass(frozen=True)
 class RunContext:
     cron_job_name: str = ""     # the cron job's name when this turn is a cron run
@@ -67,6 +88,7 @@ class RunContext:
     single_query: bool = False
     platform: str = ""
     unknown: bool = False       # Hermes' one-shot marker could not be read: fail closed
+    origin: str = ""            # what made Hermes start this turn itself
     host_blind: bool = False    # plugin-host isolation on a surface where -z cannot be told from chat
 
     def unattended_reason(self) -> Optional[str]:
@@ -76,6 +98,9 @@ class RunContext:
             return f"this session runs on the unattended {self.platform} surface"
         if self.single_query:
             return "this is a single-query run (hermes chat -q or -z)"
+        if self.origin:
+            return (f"Hermes started this turn by itself ({self.origin}), so nobody may be there (ask the user to "
+                    "confirm in a message, then try again)")
         if self.unknown:
             return ("WPBrücke cannot tell whether a person is present (this Hermes moved gateway.session_finite; "
                     "update WPBrücke)")
@@ -108,7 +133,7 @@ def run_context_from(ctx: Any) -> RunContext:
     single = bool(finite) or _session_env("HERMES_SINGLE_QUERY_SESSION").strip().lower() in _TRUTHY
     host_blind = (os.environ.get(HOST_PROCESS_ENV, "").strip().lower() in _TRUTHY and platform in HOST_BLIND_SURFACES)
     return RunContext(cron_job_name=job_name, cron_execution_id=execution_id, cron=cron, single_query=single, platform=platform,
-                      unknown=finite is None and not host_blind, host_blind=host_blind)
+                      origin=_turn_origin(ctx), unknown=finite is None and not host_blind, host_blind=host_blind)
 
 
 AUTOMATION_ACTIONS = ("create", "upload_media")

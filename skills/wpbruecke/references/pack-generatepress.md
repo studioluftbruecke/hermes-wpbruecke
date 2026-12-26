@@ -1,6 +1,6 @@
 # GeneratePress & GenerateBlocks Pack (v0.6.0)
 
-**Scope:** the GeneratePress pack authors and edits GenerateBlocks 2 / GB Pro / core pages as drafts or staged copies, sets allowlisted page layout meta, creates local patterns, runs full site build workflows, and stages GeneratePress / GP Premium / GenerateBlocks site settings (colours, local fonts, typography, Elements, global styles, overlays, conditions) through `wp_changeset` for one-click administrator Apply and Undo. It never publishes build-run pages and never runs PHP inside Elements.
+**Scope:** the GeneratePress pack authors and edits GenerateBlocks 2 / GB Pro / core pages as drafts or staged copies, sets allowlisted page layout meta, creates local patterns, runs full site build workflows, and stages GeneratePress / GP Premium / GenerateBlocks site settings (colours, typography, Elements, global styles, overlays, conditions) through `wp_changeset` for one-click administrator Apply and Undo. It never publishes build-run pages and never runs PHP inside Elements.
 
 ## When it applies
 
@@ -67,7 +67,7 @@ All theme/plugin site-level changes are staged through `wp_changeset action=stag
 | `gp_typography` | GeneratePress typography rules & font-family bindings | `manage_options` |
 | `gp_module_setting` | GP Premium module option keys (`spacing`, `blog`, `menu_plus`, `secondary_nav`, `backgrounds`, `copyright`) | `manage_options` |
 | `gp_module` | Activate/deactivate allowlisted GP Premium modules (`elements`, `font_library`, `spacing`, `blog`, `menu_plus`, `secondary_nav`, `backgrounds`, `copyright`, `disable_elements`, `woocommerce`) | `manage_options` |
-| `gp_font` | Local Font Library font entry backed by font files staged through `POST wpbruecke/v1/changeset/files` (Hermes downloads font files behind `net_safety`; the connector calls no outside service) | `manage_options` |
+| `gp_font` | Local Font Library font entry. Not usable yet: it needs font files staged on the site, and no WPBrücke tool uploads them. The person uploads fonts in WordPress | `manage_options` |
 | `gp_element` | GP Premium Element (`block`, `layout`, or `hook`, including `site-header`, `site-footer`, `page-hero`, `content-template`, etc.); `<?php` is refused and `_generate_hook_execute_php` is never set | `manage_options` |
 | `gb_setting` | GenerateBlocks settings (`generateblocks`) | `manage_options` |
 | `gb_style` | GB Pro Global Style (`gblocks_styles`) | `manage_options` |

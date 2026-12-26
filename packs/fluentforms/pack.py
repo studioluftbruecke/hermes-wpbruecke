@@ -226,7 +226,19 @@ def _preview_summary(preview: Any, data: dict) -> str:
     for k in ("new_field_keys", "removed_field_keys"):
         if preview.get(k):
             parts.append(f"{k}={cut(', '.join(str(x) for x in preview[k]), 80)}")
-    return ", ".join(parts) if parts else cut(preview, 200)
+    return _live_note(preview, data) + (", ".join(parts) if parts else cut(preview, 200))
+
+
+def _live_note(preview: dict, data: dict) -> str:
+    """What the person must know first: an existing form that is published changes in front of visitors."""
+    if not data.get("form_id"):
+        return ""
+    status = preview.get("form_status")
+    if status == "published":
+        return "This form is LIVE: visitors see the change at once. "
+    if status:
+        return "This form is not published. "
+    return "If this form is published, visitors see the change at once. "
 
 
 def run_create_form(rt, site: dict, data: dict, send) -> dict:

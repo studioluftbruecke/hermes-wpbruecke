@@ -305,6 +305,21 @@ def test_germanized_fields_work_at_both_drafts_and_publish_levels(tmp_path):
     assert fake_p.route_bodies[-1]["allow_live"] is True
 
 
+def test_a_live_product_whose_germanized_fields_fail_is_reported_with_its_id(tmp_path):
+    """The product is in the shop: calling that a failure makes Hermes create it a second time."""
+    fake, rt = s_site(tmp_path, role="wpbruecke_shop_publisher")
+    fake.germanized = False  # the connector's route answers "Germanized is not active"
+    _, made = Turn(rt).call("create-product", name="Aroma Oil", regular_price="24.00", status="publish",
+                            germanized={"unit": "ml"})
+    assert made["ok"] and made["result"]["id"] and made["result"]["status"] == "publish", made
+    assert "is created, but its Germanized fields are not" in made["result"]["germanized_error"]["message"]
+    pid = made["result"]["id"]
+    _, changed = Turn(rt).call("update-product", id=pid, name="Aroma Oil 2", germanized={"unit": "ml"})
+    assert changed["ok"] and changed["result"]["id"] == pid and "are saved" in changed["result"]["germanized_error"]["message"]
+    _, nothing = Turn(rt).call("update-product", id=pid, germanized={"unit": "ml"})
+    assert nothing["ok"] is False  # nothing was changed, so this is a failure
+
+
 def test_shop_page_preserves_woocommerce_blocks(tmp_path):
     fake, rt = s_site(tmp_path)
     turn = Turn(rt)

@@ -77,7 +77,8 @@ function wpbruecke_changeset_kind_store( $action = 'get', $kind = '', $spec = ar
  * - depends_on_kinds (string[]) Implicit dependency kind slugs.
  * - available        (callable) () -> true|WP_Error (checks whether a required plugin/theme is active).
  * - warning          (callable) ( $op ) -> string|null (optional review-screen warning).
- * - secret_keys      (string[]) Keys whose values must be redacted on GET.
+ * - secret_keys      (string[]) Fields (or keys of this kind) whose values no answer and no screen may show.
+ * - public_value     (callable) ( $value ) -> mixed: the live value without what is secret in it.
  *
  * @param string $kind Kind slug (lowercase letters, digits, underscores).
  * @param array  $spec Kind definition.
@@ -125,6 +126,7 @@ function wpbruecke_changeset_register_kind( $kind, $spec ) {
 		'available'        => ( isset( $spec['available'] ) && is_callable( $spec['available'] ) ) ? $spec['available'] : null,
 		'warning'          => ( isset( $spec['warning'] ) && is_callable( $spec['warning'] ) ) ? $spec['warning'] : null,
 		'secret_keys'      => $secrets,
+		'public_value'     => ( isset( $spec['public_value'] ) && is_callable( $spec['public_value'] ) ) ? $spec['public_value'] : null,
 	);
 	wpbruecke_changeset_kind_store( 'set', $kind, $normalized );
 	return true;
@@ -245,14 +247,137 @@ function wpbruecke_changeset_load( $migrate = true ) {
 }
 
 /**
+ * Lets one request at a time change the store: each loads it, works on its copy and saves the whole.
+ * Held while the returned object lives, so a caller keeps it in a local variable. A request that already
+ * holds the lock gets it again.
+ */
+class WPBruecke_Changeset_Lock {
+	const OPTION = 'wpbruecke_changeset_lock';
+	const WAIT   = 5;   // Seconds to wait for another request.
+	const STALE  = 120; // Seconds without a save after which a lock belongs to a killed request.
+
+	/**
+	 * This request's lock row, or empty.
+	 *
+	 * @var string
+	 */
+	private static $held = '';
+
+	/**
+	 * Take the lock.
+	 *
+	 * @return self|WP_Error
+	 */
+	public static function take() {
+		global $wpdb;
+		if ( '' !== self::$held ) {
+			return new self( false );
+		}
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery -- a lock must not pass through the options cache.
+		for ( $until = microtime( true ) + self::WAIT; ; usleep( 200000 ) ) {
+			$mine = time() . ' ' . uniqid( '', true );
+			$got  = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')", self::OPTION, $mine ) );
+			if ( ! $got ) {
+				$theirs = (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::OPTION ) );
+				if ( '' !== $theirs && (int) $theirs < time() - self::STALE ) {
+					$got = $wpdb->update( $wpdb->options, array( 'option_value' => $mine ), array( 'option_name' => self::OPTION, 'option_value' => $theirs ) );
+				}
+			}
+			if ( $got ) {
+				self::$held = $mine;
+				break;
+			}
+			if ( microtime( true ) >= $until ) {
+				return new WP_Error( 'wpbruecke_busy', __( 'Another change to the staged lines is still running, so nothing was done. Try again in a few seconds.', 'wpbruecke-connector' ), array( 'status' => 409 ) );
+			}
+		}
+		// phpcs:enable
+		// What this request read before it had the lock may be old.
+		wp_cache_delete( WPBRUECKE_CHANGESET_OPTION, 'options' );
+		wp_cache_delete( WPBRUECKE_CHANGESET_LOG_OPTION, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		register_shutdown_function( array( __CLASS__, 'release' ) );
+		return new self( true );
+	}
+
+	/**
+	 * Whether this object gives the lock back.
+	 *
+	 * @var bool
+	 */
+	private $owner;
+
+	/**
+	 * Use take().
+	 *
+	 * @param bool $owner Whether this object gives the lock back.
+	 */
+	private function __construct( $owner ) {
+		$this->owner = $owner;
+	}
+
+	/** Give the lock back when the function that took it ends. */
+	public function __destruct() {
+		if ( $this->owner ) {
+			self::release();
+		}
+	}
+
+	/** Show other requests that this one is still at work. */
+	public static function refresh() {
+		global $wpdb;
+		$next = time() . strstr( self::$held, ' ' );
+		if ( '' !== self::$held && $next !== self::$held ) {
+			$wpdb->update( $wpdb->options, array( 'option_value' => $next ), array( 'option_name' => self::OPTION, 'option_value' => self::$held ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::$held = $next;
+		}
+	}
+
+	/** Remove this request's lock row; also runs when PHP stops at a fatal error or its time limit. */
+	public static function release() {
+		global $wpdb;
+		if ( '' !== self::$held ) {
+			$wpdb->delete( $wpdb->options, array( 'option_name' => self::OPTION, 'option_value' => self::$held ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::$held = '';
+		}
+	}
+}
+
+/**
+ * Whether a line still waits for the person (staged, in conflict or failed).
+ *
+ * @param array $op Op.
+ * @return bool
+ */
+function wpbruecke_changeset_is_open( $op ) {
+	return in_array( $op['state'], array( 'staged', 'conflict', 'failed' ), true );
+}
+
+/**
  * Save the change-set store (autoload off).
  *
  * @param array $store Store.
  * @return bool
  */
 function wpbruecke_changeset_save( $store ) {
+	WPBruecke_Changeset_Lock::refresh();
 	if ( count( $store['snapshots'] ) > WPBRUECKE_CHANGESET_MAX_SNAPSHOTS ) {
 		$store['snapshots'] = array_slice( $store['snapshots'], -WPBRUECKE_CHANGESET_MAX_SNAPSHOTS );
+	}
+	// Finished lines are history: over the limit the oldest go, except those an Undo still needs.
+	$extra = count( $store['ops'] ) - WPBRUECKE_CHANGESET_MAX_OPS;
+	if ( $extra > 0 ) {
+		$undoable = array();
+		foreach ( $store['snapshots'] as $snapshot ) {
+			$undoable += array_flip( (array) $snapshot['ops'] );
+		}
+		foreach ( $store['ops'] as $i => $op ) {
+			if ( $extra > 0 && ! wpbruecke_changeset_is_open( $op ) && ! isset( $undoable[ $op['id'] ] ) ) {
+				unset( $store['ops'][ $i ] );
+				$extra--;
+			}
+		}
+		$store['ops'] = array_values( $store['ops'] );
 	}
 	$existing = get_option( WPBRUECKE_CHANGESET_OPTION, null );
 	if ( null === $existing || false === $existing ) {
@@ -419,7 +544,8 @@ function wpbruecke_changeset_sort_ops( $ops ) {
 }
 
 /**
- * Compute the current staged set hash (used by M-C2 preview HMAC domain cs|<set_hash>|<exp>).
+ * Hash of everything the review screen shows of the staged lines: a preview link and an Apply click are
+ * good for this set only.
  *
  * @param array|null $store Optional loaded store.
  * @return string Empty string when no staged ops exist, else 64-char sha256.
@@ -436,6 +562,7 @@ function wpbruecke_changeset_set_hash( $store = null ) {
 				'kind'       => $op['kind'],
 				'key'        => $op['key'],
 				'value'      => $op['value'],
+				'before'     => isset( $op['base']['hash'] ) ? $op['base']['hash'] : '',
 				'depends_on' => isset( $op['depends_on'] ) ? $op['depends_on'] : array(),
 			);
 		}
@@ -447,49 +574,71 @@ function wpbruecke_changeset_set_hash( $store = null ) {
 }
 
 /**
- * Whether an op or key is sensitive and must be redacted on GET (R51).
+ * Fill in the words and the before/after of an op from its kind.
  *
- * @param array      $op   Op array.
- * @param array|null $spec Kind spec.
- * @return bool
+ * @param array $op   Op.
+ * @param array $spec Kind spec.
+ * @return array
  */
-function wpbruecke_changeset_is_secret_op( $op, $spec = null ) {
-	if ( ! empty( $op['secret'] ) ) {
-		return true;
+function wpbruecke_changeset_describe( $op, $spec ) {
+	$desc = call_user_func( $spec['describe'], $op );
+	if ( is_array( $desc ) ) {
+		$op['words']        = isset( $desc['words'] ) ? (string) $desc['words'] : (string) $op['kind'];
+		$op['before_after'] = isset( $desc['before_after'] ) && is_array( $desc['before_after'] ) ? $desc['before_after'] : array();
 	}
-	$key = isset( $op['key'] ) ? strtolower( (string) $op['key'] ) : '';
-	if ( $spec && ! empty( $spec['secret_keys'] ) && in_array( $op['key'], $spec['secret_keys'], true ) ) {
-		return true;
-	}
-	if ( '' !== $key && preg_match( '/(password|passwd|secret|token|api_key|apikey|license|licence|webhook|private_key|smtp_pass)/i', $key ) ) {
-		return true;
-	}
-	return false;
+	return $op;
 }
 
 /**
- * Redact secret values from an op before returning it on GET (especially for reader role, R51).
+ * Replace the secret fields inside a value.
+ *
+ * @param mixed    $value Value.
+ * @param string[] $keys  Names of secret fields.
+ * @return mixed
+ */
+function wpbruecke_changeset_redact_fields( $value, $keys ) {
+	foreach ( is_array( $value ) ? $value : array() as $name => $part ) {
+		$value[ $name ] = in_array( $name, $keys, true ) ? '[redacted]' : wpbruecke_changeset_redact_fields( $part, $keys );
+	}
+	return $value;
+}
+
+/**
+ * The op as an answer or the screen may show it. Only the kind says what is secret (secret_keys, public_value):
+ * whoever stages a line picks its key, so a key never hides anything by its name.
  *
  * @param array $op Op array.
  * @return array
  */
 function wpbruecke_changeset_redact_op( $op ) {
 	$spec = wpbruecke_changeset_get_kind( isset( $op['kind'] ) ? $op['kind'] : '' );
-	if ( ! wpbruecke_changeset_is_secret_op( $op, $spec ) ) {
+	if ( ! $spec ) {
+		// Nobody can say what is secret in it, and Apply refuses it.
+		$op['value']         = '[redacted]';
+		$op['base']['value'] = '[redacted]';
+		$op['read_back']     = '[redacted]';
+		$op['before_after']  = array();
+		$op['words']         = $op['kind'];
 		return $op;
 	}
-	$op['value'] = '[redacted]';
-	if ( isset( $op['base'] ) && is_array( $op['base'] ) ) {
-		$op['base']['value'] = '[redacted]';
+	if ( ! empty( $spec['public_value'] ) ) {
+		$op['base']['value'] = call_user_func( $spec['public_value'], $op['base']['value'] );
+		$op['read_back']     = call_user_func( $spec['public_value'], $op['read_back'] );
 	}
-	if ( isset( $op['before_after'] ) && is_array( $op['before_after'] ) ) {
-		$op['before_after'] = array(
-			'before' => '[redacted]',
-			'after'  => '[redacted]',
+	if ( $spec['secret_keys'] ) {
+		// As one field named like the op, so a key that is itself secret is covered too.
+		$held = wpbruecke_changeset_redact_fields(
+			array(
+				array( $op['key'] => $op['value'] ),
+				array( $op['key'] => $op['base']['value'] ),
+				array( $op['key'] => $op['read_back'] ),
+			),
+			$spec['secret_keys']
 		);
-	}
-	if ( isset( $op['read_back'] ) ) {
-		$op['read_back'] = '[redacted]';
+		$op['value']         = $held[0][ $op['key'] ];
+		$op['base']['value'] = $held[1][ $op['key'] ];
+		$op['read_back']     = null === $op['read_back'] ? null : $held[2][ $op['key'] ];
+		$op                  = wpbruecke_changeset_describe( $op, $spec );
 	}
 	return $op;
 }
@@ -505,11 +654,7 @@ function wpbruecke_changeset_annotate_op( $op ) {
 	// Always re-render words/before_after/needs from the PHP kind table + sanitized stored payload (R3).
 	if ( $spec ) {
 		$op['needs'] = $spec['needs'];
-		$desc        = call_user_func( $spec['describe'], $op );
-		if ( is_array( $desc ) ) {
-			$op['words']        = isset( $desc['words'] ) ? (string) $desc['words'] : (string) $op['kind'];
-			$op['before_after'] = isset( $desc['before_after'] ) && is_array( $desc['before_after'] ) ? $desc['before_after'] : array();
-		}
+		$op          = wpbruecke_changeset_describe( $op, $spec );
 		if ( ! empty( $spec['warning'] ) ) {
 			$op['warning'] = call_user_func( $spec['warning'], $op );
 		}
@@ -540,8 +685,11 @@ function wpbruecke_changeset_get( $store = null ) {
 	}
 	$ops = array();
 	foreach ( $store['ops'] as $op ) {
-		$annotated = wpbruecke_changeset_annotate_op( $op );
-		$ops[]     = wpbruecke_changeset_redact_op( $annotated );
+		// Looked for in the real value: what is hidden from view is named all the same.
+		$open           = wpbruecke_changeset_is_open( $op );
+		$op['contains'] = $open ? wpbruecke_markup_names( $op['value'] ) : array();
+		$op['markup']   = $open && wpbruecke_markup_present( $op['value'] );
+		$ops[]          = wpbruecke_changeset_redact_op( wpbruecke_changeset_annotate_op( $op ) );
 	}
 	$snapshots = array();
 	foreach ( $store['snapshots'] as $snap ) {
@@ -561,6 +709,7 @@ function wpbruecke_changeset_get( $store = null ) {
 			'by'    => $snap['by'],
 			'ops'   => $snap['ops'],
 			'lines' => $lines,
+			'tried' => ! empty( $snap['tried'] ),
 		);
 	}
 	return array(
@@ -571,6 +720,17 @@ function wpbruecke_changeset_get( $store = null ) {
 		'review_url'      => function_exists( 'wpbruecke_review_url' ) ? wpbruecke_review_url() : admin_url( 'admin.php?page=wpbruecke-review' ),
 		'available_kinds' => wpbruecke_changeset_kind_names(),
 	);
+}
+
+/**
+ * HTML as the current user may save it in a post: without unfiltered_html, WordPress' post filter runs over it.
+ * Apply writes with the administrator's rights, so the filter has to run while the staging user is known.
+ *
+ * @param string $html HTML or block markup.
+ * @return string
+ */
+function wpbruecke_changeset_user_html( $html ) {
+	return current_user_can( 'unfiltered_html' ) ? $html : wp_kses_post( $html );
 }
 
 /**
@@ -588,6 +748,10 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
 	}
 	if ( count( $raw_ops ) > 50 ) {
 		return new WP_Error( 'wpbruecke_too_many_ops', __( 'At most 50 operations may be staged in one request.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	}
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
 	}
 	$store      = wpbruecke_changeset_load();
 	$staged_ids = array();
@@ -652,7 +816,10 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
 		if ( ! empty( $spec['undo_mode'] ) ) {
 			$undo_mode = (string) call_user_func( $spec['undo_mode'], $clean_key, $clean_value );
 		}
-		$op = array(
+		$sent = isset( $raw['value']['content'] ) ? $raw['value']['content'] : $raw['value'];
+		$kept = isset( $clean_value['content'] ) ? $clean_value['content'] : $clean_value;
+		$cut  = is_string( $sent ) && is_string( $kept ) && $sent !== $kept && wpbruecke_markup_present( $sent );
+		$op   = array(
 			'id'           => wpbruecke_changeset_new_op_id(),
 			'kind'         => $kind,
 			'key'          => $clean_key,
@@ -672,12 +839,10 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
 			'undo'         => $undo_mode,
 			'read_back'    => null,
 			'warning'      => null,
+			'filtered'     => $cut,
+			'removed'      => $cut ? wpbruecke_markup_removed( $sent, $kept ) : array(),
 		);
-		$desc = call_user_func( $spec['describe'], $op );
-		if ( is_array( $desc ) ) {
-			$op['words']        = isset( $desc['words'] ) ? (string) $desc['words'] : $kind;
-			$op['before_after'] = isset( $desc['before_after'] ) && is_array( $desc['before_after'] ) ? $desc['before_after'] : array();
-		}
+		$op = wpbruecke_changeset_describe( $op, $spec );
 		if ( ! empty( $spec['warning'] ) ) {
 			$op['warning'] = call_user_func( $spec['warning'], $op );
 		}
@@ -688,7 +853,7 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
 	foreach ( $new_ops as $op ) {
 		$replaced = false;
 		foreach ( $store['ops'] as $i => $existing ) {
-			if ( in_array( $existing['state'], array( 'staged', 'conflict', 'failed' ), true )
+			if ( wpbruecke_changeset_is_open( $existing )
 				&& $existing['kind'] === $op['kind']
 				&& $existing['key'] === $op['key'] ) {
 				$op['id']         = $existing['id'];
@@ -704,8 +869,8 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
 		wpbruecke_changeset_log( 'stage', $op['id'], $op['kind'], $op['key'], 'ok' );
 	}
 
-	if ( count( $store['ops'] ) > WPBRUECKE_CHANGESET_MAX_OPS ) {
-		return new WP_Error( 'wpbruecke_store_full', __( 'Too many operations in the change set.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
+	if ( count( array_filter( $store['ops'], 'wpbruecke_changeset_is_open' ) ) > WPBRUECKE_CHANGESET_MAX_OPS ) {
+		return new WP_Error( 'wpbruecke_store_full', __( 'More than 200 lines would be waiting for review. Apply or discard some on the WPBrücke Review screen first.', 'wpbruecke-connector' ), array( 'status' => 400 ) );
 	}
 	// Verify there is no dependency cycle among staged ops.
 	$staged_only = array_values(
@@ -738,6 +903,10 @@ function wpbruecke_changeset_stage( $raw_ops, $run = null ) {
  * @return array|WP_Error
  */
 function wpbruecke_changeset_remove( $op_id ) {
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
+	}
 	$op_id = trim( (string) $op_id );
 	$store = wpbruecke_changeset_load();
 	$found = -1;
@@ -751,7 +920,7 @@ function wpbruecke_changeset_remove( $op_id ) {
 		return new WP_Error( 'wpbruecke_op_not_found', sprintf( 'No operation %s in the change set.', $op_id ), array( 'status' => 404 ) );
 	}
 	$target = $store['ops'][ $found ];
-	if ( ! in_array( $target['state'], array( 'staged', 'conflict', 'failed' ), true ) ) {
+	if ( ! wpbruecke_changeset_is_open( $target ) ) {
 		return new WP_Error( 'wpbruecke_op_not_staged', __( 'Only staged operations can be removed.', 'wpbruecke-connector' ), array( 'status' => 409 ) );
 	}
 	wpbruecke_staged_font_cleanup_for_op( $target );
@@ -767,14 +936,18 @@ function wpbruecke_changeset_remove( $op_id ) {
 /**
  * Clear every staged operation (REST DELETE /changeset). Applied history and snapshots stay.
  *
- * @return array
+ * @return array|WP_Error
  */
 function wpbruecke_changeset_clear() {
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
+	}
 	$store   = wpbruecke_changeset_load();
 	$cleared = 0;
 	$kept    = array();
 	foreach ( $store['ops'] as $op ) {
-		if ( in_array( $op['state'], array( 'staged', 'conflict', 'failed' ), true ) ) {
+		if ( wpbruecke_changeset_is_open( $op ) ) {
 			wpbruecke_staged_font_cleanup_for_op( $op );
 			$cleared++;
 			wpbruecke_changeset_log( 'clear', $op['id'], $op['kind'], $op['key'], 'ok' );
@@ -794,13 +967,21 @@ function wpbruecke_changeset_clear() {
  * Discard staged operations from the review screen (all staged, or selected op ids).
  *
  * @param string[]|null $selected_ids Null for all staged ops, or list of op ids.
- * @return array
+ * @param string|null   $seen_hash    The set hash of the screen the person clicked on; null when no screen was involved.
+ * @return array|WP_Error
  */
-function wpbruecke_changeset_discard( $selected_ids = null ) {
+function wpbruecke_changeset_discard( $selected_ids = null, $seen_hash = null ) {
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
+	}
 	$store     = wpbruecke_changeset_load();
 	$discarded = array();
+	if ( null !== $seen_hash && ! hash_equals( wpbruecke_changeset_set_hash( $store ), (string) $seen_hash ) ) {
+		return new WP_Error( 'wpbruecke_set_changed', __( 'The staged changes are not the ones on the screen any more.', 'wpbruecke-connector' ) );
+	}
 	foreach ( $store['ops'] as $i => $op ) {
-		if ( ! in_array( $op['state'], array( 'staged', 'conflict', 'failed' ), true ) ) {
+		if ( ! wpbruecke_changeset_is_open( $op ) ) {
 			continue;
 		}
 		if ( null !== $selected_ids && ! in_array( $op['id'], $selected_ids, true ) ) {
@@ -873,9 +1054,14 @@ function wpbruecke_changeset_missing_caps( $needs ) {
  * Must only be invoked from admin-post.php after nonce verification.
  *
  * @param string[]|null $selected_ids Null for Apply all, or list of op ids for Apply selected.
+ * @param string|null   $seen_hash    The set hash of the screen the person clicked on; null when no screen was involved.
  * @return array|WP_Error
  */
-function wpbruecke_changeset_apply( $selected_ids = null ) {
+function wpbruecke_changeset_apply( $selected_ids = null, $seen_hash = null ) {
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
+	}
 	$store      = wpbruecke_changeset_load();
 	$all_staged = array();
 	$by_id      = array();
@@ -887,6 +1073,9 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 	}
 	if ( empty( $all_staged ) ) {
 		return new WP_Error( 'wpbruecke_nothing_staged', __( 'There are no staged changes to apply.', 'wpbruecke-connector' ) );
+	}
+	if ( null !== $seen_hash && ! hash_equals( wpbruecke_changeset_set_hash( $store ), (string) $seen_hash ) ) {
+		return new WP_Error( 'wpbruecke_set_changed', __( 'The staged changes are not the ones on the screen any more.', 'wpbruecke-connector' ) );
 	}
 
 	if ( null !== $selected_ids ) {
@@ -946,9 +1135,9 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 	$skipped_denied   = array();
 	$skipped_conflict = array();
 	$failed           = array();
-	$snapshot_lines   = array();
 	$touched_kinds    = array();
 	$not_applied_ids  = array();
+	$snapshot         = count( $store['snapshots'] );
 
 	foreach ( $sorted as $op ) {
 		$id   = $op['id'];
@@ -1029,7 +1218,11 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 		}
 
 		// 5. Execute through the owning WordPress API.
-		$res = call_user_func( $spec['apply'], $op );
+		try {
+			$res = call_user_func( $spec['apply'], $op );
+		} catch ( Throwable $e ) {
+			$res = new WP_Error( 'wpbruecke_apply_error', $e->getMessage() );
+		}
 		if ( is_wp_error( $res ) ) {
 			$store['ops'][ $idx ]['state'] = 'failed';
 			$store['ops'][ $idx ]['error'] = $res->get_error_message();
@@ -1053,9 +1246,18 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 		$store['ops'][ $idx ]['applied_at'] = gmdate( 'c' );
 		$store['ops'][ $idx ]['applied_by'] = (int) get_current_user_id();
 
-		$applied[]        = $id;
-		$touched_kinds[]  = $op['kind'];
-		$snapshot_lines[] = array(
+		$applied[]       = $id;
+		$touched_kinds[] = $op['kind'];
+		if ( ! isset( $store['snapshots'][ $snapshot ] ) ) {
+			$store['snapshots'][ $snapshot ] = array(
+				'at'    => gmdate( 'c' ),
+				'by'    => (int) get_current_user_id(),
+				'ops'   => array(),
+				'lines' => array(),
+			);
+		}
+		$store['snapshots'][ $snapshot ]['ops'][]   = $id;
+		$store['snapshots'][ $snapshot ]['lines'][] = array(
 			'op'         => $id,
 			'kind'       => $op['kind'],
 			'key'        => $op['key'],
@@ -1064,20 +1266,15 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 			'created_id' => $created_id,
 			'after_hash' => $after_hash,
 		);
+		// Saved line by line: when the next one hits a time limit, this one still has its Undo.
+		wpbruecke_changeset_save( $store );
 		wpbruecke_changeset_log( 'apply', $id, $op['kind'], $op['key'], 'ok' );
 	}
 
-	if ( ! empty( $snapshot_lines ) ) {
-		$store['snapshots'][] = array(
-			'at'    => gmdate( 'c' ),
-			'by'    => (int) get_current_user_id(),
-			'ops'   => $applied,
-			'lines' => $snapshot_lines,
-		);
+	wpbruecke_changeset_save( $store );
+	if ( ! empty( $applied ) ) {
 		wpbruecke_changeset_clear_caches( array_unique( $touched_kinds ) );
 	}
-
-	wpbruecke_changeset_save( $store );
 
 	if ( empty( $applied ) && ! empty( $skipped_denied ) && empty( $skipped_conflict ) && empty( $failed ) ) {
 		return new WP_Error(
@@ -1096,35 +1293,94 @@ function wpbruecke_changeset_apply( $selected_ids = null ) {
 }
 
 /**
- * Undo the last Apply snapshot on the stack (R20).
+ * Hash of the Applies that can be undone, newest state included. The Undo button carries it, so one click
+ * undoes once: after it, the list is another one.
  *
- * Checks each line's `needs` on the clicking person and verifies live hash === after_hash;
- * lines edited by hand since Apply are skipped and listed.
+ * @param array $snapshots Snapshots, from the store or from wpbruecke_changeset_get().
+ * @return string
+ */
+function wpbruecke_changeset_undo_hash( $snapshots ) {
+	$list = array();
+	foreach ( $snapshots as $snapshot ) {
+		$list[] = array( $snapshot['at'], $snapshot['ops'], ! empty( $snapshot['tried'] ) );
+	}
+	return wpbruecke_changeset_hash( $list );
+}
+
+/**
+ * Undo the last Apply on the stack.
  *
+ * A line is restored while the site still has the value the Apply wrote. A line that is not restored
+ * (edited by hand since, its plugin is off, the write failed) stays on the stack, and the next Undo tries
+ * it again. When such a leftover is all there is on top and still cannot be restored, that next Undo goes on
+ * to the Apply before it.
+ *
+ * @param string|null $seen_hash The undo hash of the screen the person clicked on; null when no screen was involved.
  * @return array|WP_Error
  */
-function wpbruecke_changeset_undo() {
+function wpbruecke_changeset_undo( $seen_hash = null ) {
+	$lock = WPBruecke_Changeset_Lock::take();
+	if ( is_wp_error( $lock ) ) {
+		return $lock;
+	}
 	$store = wpbruecke_changeset_load();
 	if ( empty( $store['snapshots'] ) ) {
 		return new WP_Error( 'wpbruecke_nothing_to_undo', __( 'There is no applied change set to undo.', 'wpbruecke-connector' ) );
 	}
-	$snapshot    = $store['snapshots'][ count( $store['snapshots'] ) - 1 ];
-	$lines       = isset( $snapshot['lines'] ) && is_array( $snapshot['lines'] ) ? array_reverse( $snapshot['lines'] ) : array();
+	if ( null !== $seen_hash && ! hash_equals( wpbruecke_changeset_undo_hash( $store['snapshots'] ), (string) $seen_hash ) ) {
+		return new WP_Error( 'wpbruecke_undo_changed', __( 'The applied changes are not the ones on the screen any more.', 'wpbruecke-connector' ) );
+	}
+	$undone         = array();
+	$skipped_edited = array();
+	$failed         = array();
+	for ( $at = count( $store['snapshots'] ) - 1; $at >= 0; $at-- ) {
+		$leftover = ! empty( $store['snapshots'][ $at ]['tried'] );
+		$res      = wpbruecke_changeset_undo_snapshot( $store, $at );
+		if ( is_wp_error( $res ) ) {
+			return $res;
+		}
+		$undone         = $res['undone'];
+		$skipped_edited = array_merge( $skipped_edited, $res['skipped_edited'] );
+		$failed         = array_merge( $failed, $res['failed'] );
+		if ( ! $leftover || $undone ) {
+			break;
+		}
+	}
+
+	$earlier = array();
+	foreach ( $store['snapshots'] as $snap ) {
+		foreach ( (array) $snap['ops'] as $oid ) {
+			$earlier[] = $oid;
+		}
+	}
+	return array(
+		'undone'              => $undone,
+		'skipped_edited'      => $skipped_edited,
+		'failed'              => $failed,
+		'remaining_snapshots' => count( $store['snapshots'] ),
+		'earlier_applied'     => $earlier,
+	);
+}
+
+/**
+ * Restore the lines of one Apply, last one first, and take each restored line off the stack.
+ *
+ * @param array $store Store (by ref).
+ * @param int   $at    Index of the snapshot.
+ * @return array{undone:string[],skipped_edited:array[],failed:array[]}|WP_Error
+ */
+function wpbruecke_changeset_undo_snapshot( &$store, $at ) {
+	$lines       = isset( $store['snapshots'][ $at ]['lines'] ) ? (array) $store['snapshots'][ $at ]['lines'] : array();
 	$index_by_id = array();
 	foreach ( $store['ops'] as $i => $op ) {
 		$index_by_id[ $op['id'] ] = $i;
 	}
 
-	// Check per-line capabilities across the snapshot first: if the user lacks needs on any line,
-	// refuse that line without mutating it; if any line is denied and none can proceed, refuse cleanly.
+	// If the user lacks a right for any line, nothing is touched.
 	$denied = array();
 	foreach ( $lines as $line ) {
-		$kind = isset( $line['kind'] ) ? $line['kind'] : '';
-		$spec = wpbruecke_changeset_get_kind( $kind );
-		if ( ! $spec ) {
-			continue;
-		}
-		$missing = wpbruecke_changeset_missing_caps( $spec['needs'] );
+		$spec    = wpbruecke_changeset_get_kind( isset( $line['kind'] ) ? $line['kind'] : '' );
+		$missing = $spec ? wpbruecke_changeset_missing_caps( $spec['needs'] ) : array();
 		if ( ! empty( $missing ) ) {
 			$denied[ $line['op'] ] = $missing;
 		}
@@ -1140,31 +1396,32 @@ function wpbruecke_changeset_undo() {
 		);
 	}
 
-	$undone         = array();
-	$skipped_edited = array();
-	$failed         = array();
-	$touched_kinds  = array();
+	$store['snapshots'][ $at ]['tried'] = true;
 
-	foreach ( $lines as $line ) {
+	$out           = array(
+		'undone'         => array(),
+		'skipped_edited' => array(),
+		'failed'         => array(),
+	);
+	$touched_kinds = array();
+	foreach ( array_reverse( $lines, true ) as $n => $line ) {
 		$op_id = $line['op'];
 		$kind  = isset( $line['kind'] ) ? $line['kind'] : '';
 		$key   = isset( $line['key'] ) ? $line['key'] : '';
 		$spec  = wpbruecke_changeset_get_kind( $kind );
-		if ( ! $spec ) {
-			$failed[] = $op_id;
-			continue;
-		}
-		$op = isset( $index_by_id[ $op_id ] ) ? $store['ops'][ $index_by_id[ $op_id ] ] : array(
+		$op    = isset( $index_by_id[ $op_id ] ) ? $store['ops'][ $index_by_id[ $op_id ] ] : array(
 			'id'   => $op_id,
 			'kind' => $kind,
 			'key'  => $key,
 		);
 
-		// Hand-edit conflict check: restore only while live hash still equals after_hash (R20).
-		$current_live = call_user_func( $spec['read_live'], $key );
-		$current_hash = wpbruecke_changeset_hash( $current_live );
-		if ( isset( $line['after_hash'] ) && '' !== $line['after_hash'] && $current_hash !== $line['after_hash'] ) {
-			$skipped_edited[] = array(
+		$error = '';
+		$res   = null;
+		$avail = $spec && ! empty( $spec['available'] ) ? call_user_func( $spec['available'] ) : true;
+		if ( ! $spec || empty( $spec['undo_op'] ) || true !== $avail ) {
+			$error = is_wp_error( $avail ) ? $avail->get_error_message() : __( 'the plugin it belongs to is not active', 'wpbruecke-connector' );
+		} elseif ( ! empty( $line['after_hash'] ) && wpbruecke_changeset_hash( call_user_func( $spec['read_live'], $key ) ) !== $line['after_hash'] ) {
+			$out['skipped_edited'][] = array(
 				'op'     => $op_id,
 				'kind'   => $kind,
 				'key'    => $key,
@@ -1173,53 +1430,50 @@ function wpbruecke_changeset_undo() {
 			);
 			wpbruecke_changeset_log( 'undo', $op_id, $kind, $key, 'skipped', 'changed after the Apply; left as it is' );
 			continue;
+		} else {
+			try {
+				$res = call_user_func( $spec['undo_op'], $op, $line );
+			} catch ( Throwable $e ) {
+				$res = new WP_Error( 'wpbruecke_undo_error', $e->getMessage() );
+			}
+			$error = is_wp_error( $res ) ? $res->get_error_message() : '';
+		}
+		if ( '' !== $error ) {
+			$out['failed'][] = array(
+				'op'     => $op_id,
+				'kind'   => $kind,
+				'key'    => $key,
+				'words'  => isset( $op['words'] ) ? $op['words'] : $kind,
+				'reason' => $error,
+			);
+			wpbruecke_changeset_log( 'undo', $op_id, $kind, $key, 'failed', $error );
+			continue;
 		}
 
-		if ( empty( $spec['undo_op'] ) ) {
-			$failed[] = $op_id;
-			wpbruecke_changeset_log( 'undo', $op_id, $kind, $key, 'failed', 'no undo handler' );
-			continue;
-		}
-		$res = call_user_func( $spec['undo_op'], $op, $line );
-		if ( is_wp_error( $res ) ) {
-			$failed[] = $op_id;
-			wpbruecke_changeset_log( 'undo', $op_id, $kind, $key, 'failed', $res->get_error_message() );
-			continue;
-		}
-		$read_back = ( is_array( $res ) && array_key_exists( 'read_back', $res ) )
-			? $res['read_back']
-			: call_user_func( $spec['read_live'], $key );
 		if ( isset( $index_by_id[ $op_id ] ) ) {
-			$store['ops'][ $index_by_id[ $op_id ] ]['state']     = 'undone';
-			$store['ops'][ $index_by_id[ $op_id ] ]['read_back'] = $read_back;
-			$store['ops'][ $index_by_id[ $op_id ] ]['undone_at'] = gmdate( 'c' );
+			$i = $index_by_id[ $op_id ];
+
+			$store['ops'][ $i ]['state']     = 'undone';
+			$store['ops'][ $i ]['read_back'] = ( is_array( $res ) && array_key_exists( 'read_back', $res ) ) ? $res['read_back'] : call_user_func( $spec['read_live'], $key );
+			$store['ops'][ $i ]['undone_at'] = gmdate( 'c' );
 		}
-		$undone[]        = $op_id;
-		$touched_kinds[] = $kind;
+		unset( $store['snapshots'][ $at ]['lines'][ $n ] );
+		$store['snapshots'][ $at ]['ops'] = array_values( array_diff( (array) $store['snapshots'][ $at ]['ops'], array( $op_id ) ) );
+		$out['undone'][]                  = $op_id;
+		$touched_kinds[]                  = $kind;
+		wpbruecke_changeset_save( $store );
 		wpbruecke_changeset_log( 'undo', $op_id, $kind, $key, 'ok' );
 	}
 
-	// Pop the last snapshot from the stack; earlier snapshots stay intact.
-	array_pop( $store['snapshots'] );
-	if ( ! empty( $touched_kinds ) ) {
-		wpbruecke_changeset_clear_caches( array_unique( $touched_kinds ) );
+	$store['snapshots'][ $at ]['lines'] = array_values( $store['snapshots'][ $at ]['lines'] );
+	if ( empty( $store['snapshots'][ $at ]['lines'] ) ) {
+		array_splice( $store['snapshots'], $at, 1 );
 	}
 	wpbruecke_changeset_save( $store );
-
-	$earlier = array();
-	foreach ( $store['snapshots'] as $snap ) {
-		foreach ( (array) $snap['ops'] as $oid ) {
-			$earlier[] = $oid;
-		}
+	if ( $touched_kinds ) {
+		wpbruecke_changeset_clear_caches( array_unique( $touched_kinds ) );
 	}
-
-	return array(
-		'undone'              => $undone,
-		'skipped_edited'      => $skipped_edited,
-		'failed'              => $failed,
-		'remaining_snapshots' => count( $store['snapshots'] ),
-		'earlier_applied'     => $earlier,
-	);
+	return $out;
 }
 
 /* =========================================================================

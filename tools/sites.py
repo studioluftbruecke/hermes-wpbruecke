@@ -32,7 +32,8 @@ SCHEMA = {
         f"{', '.join(packs_mod.ids())}; any other id is refused), design (overrides only: colors [{{slug, name, "
         "value}], fonts {body, headings}, logo), proof.widths, proof.extra_hosts, memory.tone, memory.languages, "
         "memory.do_not_touch, memory.notes, automations (each may say publish: true). Never put a password into a "
-        "site file. Changing url, connect_ip, proof.extra_hosts, packs or automations asks the user first and is "
+        "site file. Changing url, connect_ip, proof.extra_hosts, memory.do_not_touch, packs or automations asks the "
+        "user first and is "
         "refused in unattended runs."),
     "parameters": {"type": "object", "properties": {
         "action": {"type": "string", "enum": list(ACTIONS)},
@@ -176,7 +177,7 @@ def handle(rt: Runtime, args: dict, author: str = "hermes") -> dict:
                 return {"ok": False, "error": "bad_args", "message": "update needs changes: {field: value}"}
             rt.site(site_id)
             res = rt.sites.update(site_id, changes, author, preview=bool(args.get("preview")))
-            res["guarded"] = _guarded_keys(changes)
+            res["guarded"] = _guarded_changes(changes)
             return {"ok": True, **res}
         if action == "history":
             rt.site(site_id)
@@ -207,6 +208,13 @@ def _guarded_keys(fields: dict) -> list:
     return sorted(keys)
 
 
+def _guarded_changes(changes: dict) -> list:
+    """An update can also take pages off the do-not-touch list; anything but a mapping empties the whole memory."""
+    memory = changes.get("memory", {})
+    listed = not isinstance(memory, dict) or "do_not_touch" in memory
+    return sorted(_guarded_keys(changes) + (["memory.do_not_touch"] if listed else []))
+
+
 def touches_guarded(args: Any) -> list:
     """Which guarded fields an agent call would change (the M4 gate asks the user for these)."""
     if not isinstance(args, dict):
@@ -217,7 +225,7 @@ def touches_guarded(args: Any) -> list:
         return _guarded_keys(f) if isinstance(f, dict) else []
     if action == "update" and not args.get("preview"):
         c = args.get("changes") or {}
-        return _guarded_keys(c) if isinstance(c, dict) else []
+        return _guarded_changes(c) if isinstance(c, dict) else []
     if action in ("restore", "remove"):
         return ["(whole site file)"]
     return []

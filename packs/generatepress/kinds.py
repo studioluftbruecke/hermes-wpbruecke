@@ -250,7 +250,7 @@ def gp_element_op(
     *,
     element_type: str = "block",
     block_type: Optional[str] = None,
-    content: str = "",
+    content: Optional[str] = None,
     display_rules: Optional[list[dict[str, str]]] = None,
     exclude_rules: Optional[list[dict[str, str]]] = None,
     user_rules: Optional[list[str]] = None,
@@ -278,12 +278,13 @@ def gp_element_op(
     val: dict[str, Any] = {
         "title": clean_title,
         "element_type": etype,
-        "content": str(content or ""),
         "display_rules": list(display_rules or []),
         "exclude_rules": list(exclude_rules or []),
         "user_rules": list(user_rules or []),
         "meta": raw_meta,
     }
+    if content is not None:  # left out, the live content stays; "" removes it
+        val["content"] = str(content)
     return _with_deps({"kind": "gp_element", "key": clean_slug, "value": val}, depends_on)
 
 
@@ -407,7 +408,7 @@ def gb_overlay_op(
     title: str,
     *,
     overlay_type: str = "standard",
-    content: str = "",
+    content: Optional[str] = None,
     meta: Optional[dict[str, Any]] = None,
     depends_on: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
@@ -424,9 +425,10 @@ def gb_overlay_op(
     val = {
         "title": clean_title,
         "type": otype,
-        "content": str(content or ""),
         "meta": dict(meta or {}),
     }
+    if content is not None:  # left out, the live content stays; "" removes it
+        val["content"] = str(content)
     return _with_deps({"kind": "gb_overlay", "key": clean_slug, "value": val}, depends_on)
 
 
@@ -765,7 +767,10 @@ def _detect_compiler_runtime() -> dict[str, Optional[str]]:
         runtime = "cdp"
     else:
         runtime = "none"
-    return {"runtime": runtime, "node_path": node_bin, "chromium_path": chromium_bin}
+    problem = styles_builder.NODE_PROBLEMS.get(node_bin or "")
+    if problem:
+        runtime = "cdp" if chromium_bin else "none"
+    return {"runtime": runtime, "node_path": node_bin, "chromium_path": chromium_bin, "node_problem": problem}
 
 
 def _styles_builder_status(gb_version: Optional[str]) -> dict[str, Any]:
@@ -919,6 +924,8 @@ def doctor_line(view: dict[str, Any]) -> list[str]:
         "cdp": "browser fallback (CDP)",
         "none": "unavailable (install node or Chromium)",
     }.get(str(sb.get("runtime") or "none"), str(sb.get("runtime")))
+    if sb.get("node_problem"):
+        rt_label += f"; {sb['node_problem']}"
     if sb.get("status") == "pinned":
         lines.append(
             f"styles-builder.js (GB {sb.get('gb_version')}): pinned sha256 {sb.get('sha256')}; compiler: {rt_label}"

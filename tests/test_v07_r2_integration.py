@@ -164,8 +164,54 @@ def test_wp_build_legal_skeletons_write_gate_and_creation(tmp_path):
         assert post["meta"].get("_wpbruecke_legal_skeleton") == 1
         assert "needs your legal text" in post["content"]["raw"].lower()
         assert "§ 5 tmg" not in post["content"]["raw"].lower()
-    assert res.get("blocking_warning")
+    assert "publishing is blocked" in res["blocking_warning"] and all(c["publish_blocked"] for c in created)
+    assert "no legal advice" in res["legal_note"]
     assert isinstance(res.get("legal_check"), dict)
+
+
+def test_without_a_connector_a_skeleton_promises_no_protection(tmp_path):
+    fake, rt = _setup_site(tmp_path, connector=None)
+    plugin, run_ctx = load_plugin(), mod("lanes").RunContext()
+    handler = plugin.make_build_handler(rt.get_setting, rt.store.root, lambda: run_ctx, rt.get_secret, transport=fake,
+                                        tickets=mod("hooks").Tickets(), wporg_fetch=lambda u: {"version": "7.1.5"})
+    res = json.loads(handler({"action": "legal_skeletons", "site": "s"}, session_id="s1"))
+    assert res["ok"] and res["created"] and not any(c["publish_blocked"] for c in res["created"])
+    item = mod("desk").Desk(rt.store).get(res["created"][0]["desk_item"])
+    for text in (res["blocking_warning"], item["notes"][0]["text"]):
+        assert "nothing on this site stops it" in text and "refused" not in text and "blocked" not in text
+    guide = mod("packs.generatepress.build").handoff_guide({"site": "s", "brief": {}, "legal_skeletons": res["created"]})
+    assert "nothing in WordPress stops them" in guide and "publishing is blocked" not in guide
+
+
+# --- third-party content in a draft --------------------------------------------------------------
+
+MAP = '<!-- wp:html --><iframe src="https://www.google.com/maps/embed?pb=1"></iframe><!-- /wp:html -->'
+
+
+@pytest.mark.parametrize("consent, says", [
+    ({"installed": False}, "without being asked"),
+    ({"installed": True, "plugin": "complianz", "banner_active": True, "blocker_active": False}, "without being asked"),
+    ({"installed": True, "plugin": "complianz", "banner_active": True, "blocker_active": True}, "complianz is on"),
+    (None, "cannot see here"),
+], ids=["none", "banner only", "both", "no connector"])
+def test_a_draft_with_third_party_content_carries_a_consent_note(tmp_path, consent, says):
+    fake, rt = _setup_site(tmp_path, connector="0.7.0" if consent else None)
+    if consent:
+        fake.routes[("GET", "/wp-json/wpbruecke/v1/legal")] = FakeWP.j(200, {"consent": consent})
+    plugin, run_ctx = load_plugin(), mod("lanes").RunContext()
+    draft_h = plugin.make_draft_handler(rt.get_setting, rt.store.root, lambda: run_ctx, rt.get_secret, transport=fake,
+                                        tickets=mod("hooks").Tickets(), wporg_fetch=lambda u: {"version": "7.1.5"})
+
+    def draft(**args):
+        return json.loads(draft_h({"site": "s", **args}, session_id="x"))
+    live = fake.add_post(title="Contact")
+    made = draft(action="create", title="Contact", content=MAP)
+    for out in (made, draft(action="update", id=made["wp_id"], content=MAP), draft(action="stage", id=live["id"], content=MAP)):
+        assert out["ok"], out
+        note = next(n for n in out["notes"] if "www.google.com" in n)
+        assert says in note
+    own = '<!-- wp:html --><iframe src="https://test.example/map"></iframe><!-- /wp:html -->'
+    assert not any("loads content" in n for n in draft(action="create", title="T", content=own).get("notes") or [])
 
 
 # --- 4. tools/draft.py refuses publish & schedule on legal skeletons ----------------------------

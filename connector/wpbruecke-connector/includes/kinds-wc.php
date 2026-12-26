@@ -92,6 +92,8 @@ function wpbruecke_register_wc_changeset_kinds() {
 			'available' => 'wpbruecke_kind_wc_available',
 			'validate'  => 'wpbruecke_kind_wc_shipping_zone_validate',
 			'read_live' => 'wpbruecke_kind_wc_shipping_zone_read_live',
+			// Answers show this instead of the live value; the stored snapshot stays whole.
+			'public_value' => 'wpbruecke_kind_wc_shipping_zone_public',
 			'describe'  => 'wpbruecke_kind_wc_shipping_zone_describe',
 			'apply'     => 'wpbruecke_kind_wc_shipping_zone_apply',
 			'undo_op'   => 'wpbruecke_kind_wc_shipping_zone_undo',
@@ -580,6 +582,59 @@ function wpbruecke_kind_wc_shipping_read_zone_by_id( $zone_id ) {
 }
 
 /**
+ * Which method of the zone each entry of a line means. An entry with an instance_id means that one. An entry
+ * without means the only method of its type, or a new one when there is none left.
+ *
+ * @param array $entries Entries of a line.
+ * @param array $live    Methods the zone has now.
+ * @return int[]|WP_Error Instance id per entry, 0 for a new method; an error when an entry is not clear.
+ */
+function wpbruecke_kind_wc_shipping_match_methods( $entries, $live ) {
+	$types = array_column( $live, 'method_id', 'instance_id' );
+	$found = array();
+	foreach ( $entries as $i => $entry ) {
+		$iid = (int) $entry['instance_id'];
+		if ( $iid || ! empty( $entry['remove'] ) ) {
+			if ( ! isset( $types[ $iid ] ) || $types[ $iid ] !== $entry['method_id'] ) {
+				return new WP_Error( 'wpbruecke_bad_value', sprintf( 'The zone has no "%s" method with instance_id %d.', $entry['method_id'], $iid ), array( 'status' => 400 ) );
+			}
+			if ( in_array( $iid, $found, true ) ) {
+				return new WP_Error( 'wpbruecke_bad_value', sprintf( 'The line names the method with instance_id %d twice.', $iid ), array( 'status' => 400 ) );
+			}
+			$found[ $i ] = $iid;
+		}
+	}
+	foreach ( $entries as $i => $entry ) {
+		if ( isset( $found[ $i ] ) ) {
+			continue;
+		}
+		$same = array_keys( $types, $entry['method_id'], true );
+		if ( count( $same ) > 1 ) {
+			$names = array();
+			foreach ( $live as $m ) {
+				if ( $m['method_id'] === $entry['method_id'] ) {
+					$names[] = $m['instance_id'] . ' "' . wpbruecke_kind_wc_shipping_method_title( $m ) . '"';
+				}
+			}
+			return new WP_Error( 'wpbruecke_bad_value', sprintf( 'The zone has several %s methods: %s. Send the instance_id of the one to change. A further one is added in WooCommerce.', $entry['method_id'], implode( ', ', $names ) ), array( 'status' => 400 ) );
+		}
+		$free        = array_diff( $same, $found );
+		$found[ $i ] = $free ? (int) reset( $free ) : 0;
+	}
+	return $found;
+}
+
+/**
+ * The title a shipping method shows, or its type when it has none.
+ *
+ * @param array $method Method with settings and method_id.
+ * @return string
+ */
+function wpbruecke_kind_wc_shipping_method_title( $method ) {
+	return isset( $method['settings']['title'] ) && is_scalar( $method['settings']['title'] ) && '' !== (string) $method['settings']['title'] ? (string) $method['settings']['title'] : $method['method_id'];
+}
+
+/**
  * Validate one wc_shipping_zone op.
  *
  * @param string $key   Zone key ('zone:<id>' or '<id>' or 'name:<slug>').
@@ -588,7 +643,7 @@ function wpbruecke_kind_wc_shipping_read_zone_by_id( $zone_id ) {
  */
 function wpbruecke_kind_wc_shipping_zone_validate( $key, $value ) {
 	if ( ! is_array( $value ) ) {
-		return new WP_Error( 'wpbruecke_bad_value', 'wc_shipping_zone value must be an object {name, order?, locations?, methods}.', array( 'status' => 400 ) );
+		return new WP_Error( 'wpbruecke_bad_value', 'wc_shipping_zone value must be an object {name, order?, locations?, methods?}.', array( 'status' => 400 ) );
 	}
 	$name = isset( $value['name'] ) && is_scalar( $value['name'] ) ? trim( sanitize_text_field( (string) $value['name'] ) ) : '';
 	if ( '' === $name ) {
@@ -606,7 +661,6 @@ function wpbruecke_kind_wc_shipping_zone_validate( $key, $value ) {
 		}
 		$clean_key = 'name:' . $slug;
 	}
-	$order    = isset( $value['order'] ) ? max( 0, (int) $value['order'] ) : 0;
 	$raw_locs = isset( $value['locations'] ) && is_array( $value['locations'] ) ? $value['locations'] : array();
 	$locs     = array();
 	foreach ( $raw_locs as $loc ) {
@@ -630,22 +684,27 @@ function wpbruecke_kind_wc_shipping_zone_validate( $key, $value ) {
 	$allowed_methods = wpbruecke_kind_wc_shipping_allowed_methods();
 	$raw_methods     = isset( $value['methods'] ) && is_array( $value['methods'] ) ? $value['methods'] : array();
 	$methods         = array();
-	$m_idx           = 1;
 	foreach ( $raw_methods as $m ) {
 		if ( ! is_array( $m ) ) {
 			return new WP_Error( 'wpbruecke_bad_value', 'Each shipping method must be an object.', array( 'status' => 400 ) );
 		}
 		$mid = isset( $m['method_id'] ) ? sanitize_key( (string) $m['method_id'] ) : '';
+		$iid = isset( $m['instance_id'] ) ? absint( $m['instance_id'] ) : 0;
+		if ( ! empty( $m['remove'] ) ) {
+			$methods[] = array(
+				'instance_id' => $iid,
+				'method_id'   => $mid,
+				'remove'      => true,
+			);
+			continue;
+		}
 		if ( ! isset( $allowed_methods[ $mid ] ) ) {
 			return new WP_Error(
 				'wpbruecke_bad_value',
-				sprintf( 'Shipping method "%s" is not allowed (allowed: flat_rate, free_shipping, local_pickup).', $mid ),
+				sprintf( 'Shipping method "%s" cannot be changed here (only flat_rate, free_shipping, local_pickup). Leave it out to keep it, or send its instance_id with "remove": true.', $mid ),
 				array( 'status' => 400 )
 			);
 		}
-		$iid      = isset( $m['instance_id'] ) ? absint( $m['instance_id'] ) : 0;
-		$m_order  = isset( $m['order'] ) ? max( 0, (int) $m['order'] ) : $m_idx;
-		$enabled  = array_key_exists( 'enabled', $m ) ? (bool) $m['enabled'] : true;
 		$raw_s    = isset( $m['settings'] ) && is_array( $m['settings'] ) ? $m['settings'] : array();
 		$clean_s  = array();
 		foreach ( $raw_s as $sk => $sv ) {
@@ -681,24 +740,40 @@ function wpbruecke_kind_wc_shipping_zone_validate( $key, $value ) {
 				$clean_s['ignore_discounts'] = $yn;
 			}
 		}
-		$methods[] = array(
+		$method = array(
 			'instance_id' => $iid,
 			'method_id'   => $mid,
-			'order'       => $m_order,
-			'enabled'     => $enabled,
 			'settings'    => $clean_s,
 		);
-		++$m_idx;
+		if ( isset( $m['order'] ) ) {
+			$method['order'] = max( 0, (int) $m['order'] );
+		}
+		if ( isset( $m['enabled'] ) ) {
+			$method['enabled'] = (bool) $m['enabled'];
+		}
+		$methods[] = $method;
 	}
 
+	$live  = wpbruecke_kind_wc_shipping_zone_read_live( $clean_key );
+	$match = wpbruecke_kind_wc_shipping_match_methods( $methods, $live ? $live['methods'] : array() );
+	if ( is_wp_error( $match ) ) {
+		return $match;
+	}
+
+	// What the line leaves out stays as it is on the site, so it is not stored.
+	$clean = array(
+		'name'    => $name,
+		'methods' => $methods,
+	);
+	if ( isset( $value['order'] ) ) {
+		$clean['order'] = max( 0, (int) $value['order'] );
+	}
+	if ( $locs ) {
+		$clean['locations'] = $locs;
+	}
 	return array(
 		'key'   => $clean_key,
-		'value' => array(
-			'name'      => $name,
-			'order'     => $order,
-			'locations' => $locs,
-			'methods'   => $methods,
-		),
+		'value' => $clean,
 	);
 }
 
@@ -717,24 +792,69 @@ function wpbruecke_kind_wc_shipping_zone_read_live( $key ) {
 }
 
 /**
+ * A zone's state as an answer may show it: only the method settings Hermes can set. Carriers keep account
+ * data and keys in the others.
+ *
+ * @param array|null $zone Zone state.
+ * @return array|null
+ */
+function wpbruecke_kind_wc_shipping_zone_public( $zone ) {
+	$allowed = wpbruecke_kind_wc_shipping_allowed_methods();
+	foreach ( isset( $zone['methods'] ) ? $zone['methods'] : array() as $i => $m ) {
+		$keys = isset( $allowed[ $m['method_id'] ] ) ? $allowed[ $m['method_id'] ] : array();
+
+		$zone['methods'][ $i ]['settings'] = array_intersect_key( $m['settings'], array_flip( $keys ) );
+	}
+	return $zone;
+}
+
+/**
  * Describe wc_shipping_zone op.
  *
  * @param array $op Op.
  * @return array
  */
 function wpbruecke_kind_wc_shipping_zone_describe( $op ) {
-	$val    = $op['value'];
-	$mnames = array();
-	foreach ( (array) $val['methods'] as $m ) {
-		$mnames[] = $m['method_id'] . ( ! empty( $m['settings']['cost'] ) ? ' (' . $m['settings']['cost'] . ')' : ( ! empty( $m['settings']['min_amount'] ) ? ' (min ' . $m['settings']['min_amount'] . ')' : '' ) );
+	$val     = $op['value'];
+	$before  = isset( $op['base']['value'] ) && is_array( $op['base']['value'] ) ? $op['base']['value'] : null;
+	$parts   = array();
+	$removed = array();
+	$live    = $before ? $before['methods'] : array();
+	$match   = wpbruecke_kind_wc_shipping_match_methods( $val['methods'], $live );
+	$titles  = array();
+	foreach ( $live as $m ) {
+		$titles[ $m['instance_id'] ] = $m['method_id'] . ' "' . wpbruecke_kind_wc_shipping_method_title( $m ) . '"';
 	}
-	$words  = sprintf( 'Shipping zone "%s" (%s): %s', $val['name'], $op['key'], ! empty( $mnames ) ? implode( ', ', $mnames ) : 'no methods' );
-	$before = isset( $op['base']['value'] ) ? $op['base']['value'] : null;
+	foreach ( (array) $val['methods'] as $i => $m ) {
+		$iid  = is_wp_error( $match ) ? 0 : $match[ $i ];
+		$name = isset( $titles[ $iid ] ) ? $titles[ $iid ] : ( $before ? 'adds ' : '' ) . $m['method_id'];
+		if ( ! empty( $m['remove'] ) ) {
+			$removed[] = 'removes ' . $name;
+			continue;
+		}
+		foreach ( array( 'cost' => '', 'min_amount' => 'min ' ) as $field => $word ) {
+			if ( isset( $m['settings'][ $field ] ) && '' !== $m['settings'][ $field ] ) {
+				$name .= ' (' . $word . $m['settings'][ $field ] . ')';
+				break;
+			}
+		}
+		$parts[] = $name;
+	}
+	if ( ! empty( $val['locations'] ) ) {
+		$regions = array_column( $val['locations'], 'code' );
+		$gone    = $before ? array_diff( array_column( $before['locations'], 'code' ), $regions ) : array();
+		$parts[] = 'regions ' . implode( ', ', $regions );
+		if ( $gone ) {
+			$removed[] = 'removes region ' . implode( ', ', $gone );
+		}
+	}
+	$parts = array_merge( $parts, $removed );
+	$after = $before ? array_merge( $parts, array( 'other methods and regions stay' ) ) : $parts;
 	return array(
-		'words'        => $words,
+		'words'        => sprintf( 'Shipping zone "%s" (%s): %s', $val['name'], $op['key'], $parts ? implode( '; ', $parts ) : 'name only' ),
 		'before_after' => array(
-			'before' => is_array( $before ) ? sprintf( '%s (%d methods)', $before['name'], count( (array) $before['methods'] ) ) : 'none',
-			'after'  => sprintf( '%s (%d methods: %s)', $val['name'], count( (array) $val['methods'] ), implode( ', ', $mnames ) ),
+			'before' => $before ? sprintf( '%s: %s; regions %s', $before['name'], $titles ? implode( ', ', $titles ) : 'no methods', $before['locations'] ? implode( ', ', array_column( $before['locations'], 'code' ) ) : 'everywhere' ) : 'none',
+			'after'  => $val['name'] . ': ' . implode( '; ', $after ),
 		),
 	);
 }
@@ -765,14 +885,18 @@ function wpbruecke_kind_wc_shipping_zone_apply( $op ) {
 	$table = $wpdb->prefix . 'woocommerce_shipping_zone_methods';
 
 	$is_create = ( null === $zid );
+	$before    = $is_create ? null : wpbruecke_kind_wc_shipping_read_zone_by_id( $zid );
+	$match     = wpbruecke_kind_wc_shipping_match_methods( $val['methods'], $before ? $before['methods'] : array() );
+	if ( is_wp_error( $match ) ) {
+		return $match;
+	}
 	if ( $is_create ) {
 		if ( 0 === strpos( $key, 'zone:' ) ) {
 			return new WP_Error( 'wpbruecke_not_found', sprintf( 'Shipping zone %s does not exist.', $key ) );
 		}
-		$before = null;
-		$zone   = new WC_Shipping_Zone();
+		$zone = new WC_Shipping_Zone();
 		$zone->set_zone_name( $val['name'] );
-		$zone->set_zone_order( (int) $val['order'] );
+		$zone->set_zone_order( isset( $val['order'] ) ? (int) $val['order'] : 0 );
 		$zone->save();
 		$zid = (int) $zone->get_id();
 		if ( ! empty( $val['locations'] ) ) {
@@ -780,67 +904,51 @@ function wpbruecke_kind_wc_shipping_zone_apply( $op ) {
 			$zone->save();
 		}
 	} else {
-		$before = wpbruecke_kind_wc_shipping_read_zone_by_id( $zid );
-		$zone   = new WC_Shipping_Zone( $zid );
+		$zone = new WC_Shipping_Zone( $zid );
 		if ( 0 !== $zid ) {
 			$zone->set_zone_name( $val['name'] );
-			$zone->set_zone_order( (int) $val['order'] );
-			$zone->set_locations( $val['locations'] );
+			if ( isset( $val['order'] ) ) {
+				$zone->set_zone_order( (int) $val['order'] );
+			}
+			if ( ! empty( $val['locations'] ) ) {
+				$zone->set_locations( $val['locations'] );
+			}
 			$zone->save();
 		}
 	}
 
-	$existing_methods = is_array( $before ) && isset( $before['methods'] ) ? $before['methods'] : array();
-	$used_iids        = array();
-	$created_iids     = array();
-
-	foreach ( (array) $val['methods'] as $desired ) {
-		$mid     = $desired['method_id'];
-		$want_id = (int) $desired['instance_id'];
-		$matched = 0;
-
-		// 1. Exact instance_id match if supplied and belongs to this zone with same method_id.
-		if ( $want_id > 0 ) {
-			foreach ( $existing_methods as $ex ) {
-				if ( (int) $ex['instance_id'] === $want_id && $ex['method_id'] === $mid && ! isset( $used_iids[ $want_id ] ) ) {
-					$matched = $want_id;
-					break;
-				}
-			}
+	$created_iids = array();
+	foreach ( (array) $val['methods'] as $i => $desired ) {
+		if ( ! empty( $desired['remove'] ) ) {
+			$zone->delete_shipping_method( $match[ $i ] );
+			continue;
 		}
-		// 2. Otherwise match first unused existing method of the same method_id in place.
-		if ( 0 === $matched ) {
-			foreach ( $existing_methods as $ex ) {
-				$ex_id = (int) $ex['instance_id'];
-				if ( $ex['method_id'] === $mid && ! isset( $used_iids[ $ex_id ] ) ) {
-					$matched = $ex_id;
-					break;
-				}
-			}
+		$mid = $desired['method_id'];
+		$iid = $match[ $i ];
+		if ( ! $iid ) {
+			$iid            = (int) $zone->add_shipping_method( $mid );
+			$created_iids[] = $iid;
 		}
 
-		if ( $matched > 0 ) {
-			$iid               = $matched;
-			$used_iids[ $iid ] = true;
-		} else {
-			$iid               = (int) $zone->add_shipping_method( $mid );
-			$used_iids[ $iid ] = true;
-			$created_iids[]    = $iid;
+		$row = array();
+		if ( isset( $desired['order'] ) ) {
+			$row['method_order'] = (int) $desired['order'];
 		}
-
-		$wpdb->update(
-			$table,
-			array(
-				'method_order' => (int) $desired['order'],
-				'is_enabled'   => $desired['enabled'] ? 1 : 0,
-			),
-			array(
-				'instance_id' => $iid,
-				'zone_id'     => $zid,
-			),
-			array( '%d', '%d' ),
-			array( '%d', '%d' )
-		);
+		if ( isset( $desired['enabled'] ) ) {
+			$row['is_enabled'] = $desired['enabled'] ? 1 : 0;
+		}
+		if ( $row ) {
+			$wpdb->update(
+				$table,
+				$row,
+				array(
+					'instance_id' => $iid,
+					'zone_id'     => $zid,
+				),
+				'%d',
+				'%d'
+			);
+		}
 
 		$opt_name = 'woocommerce_' . $mid . '_' . $iid . '_settings';
 		$cur_opt  = get_option( $opt_name, array() );
@@ -849,14 +957,6 @@ function wpbruecke_kind_wc_shipping_zone_apply( $op ) {
 		}
 		$merged = array_merge( $cur_opt, $desired['settings'] );
 		update_option( $opt_name, $merged );
-	}
-
-	// Remove any existing method omitted from desired list (Undo restores its exact instance_id).
-	foreach ( $existing_methods as $ex ) {
-		$ex_id = (int) $ex['instance_id'];
-		if ( empty( $used_iids[ $ex_id ] ) ) {
-			$zone->delete_shipping_method( $ex_id );
-		}
 	}
 
 	wpbruecke_kind_wc_shipping_clear_cache();
@@ -1616,7 +1716,7 @@ function wpbruecke_kind_wc_coupon_write_fields( $coupon, $code, $v ) {
 	$coupon->set_code( $code );
 	$coupon->set_discount_type( $v['discount_type'] );
 	$coupon->set_amount( $v['amount'] );
-	$coupon->set_description( $v['description'] );
+	$coupon->set_description( wp_slash( $v['description'] ) ); // WooCommerce hands it to wp_insert_post() as it is.
 	$coupon->set_date_expires( '' !== $v['date_expires'] ? $v['date_expires'] : null );
 	$coupon->set_individual_use( ! empty( $v['individual_use'] ) );
 	$coupon->set_usage_limit( (int) $v['usage_limit'] );

@@ -13,6 +13,7 @@ from .. import connector_zip as connector_zip_mod
 from .. import features as features_mod
 from .. import packs as packs_mod
 from .. import settings as settings_mod
+from ..facts import newer
 from ..runtime import NotFound, Runtime
 from ..store import StoreError
 
@@ -41,13 +42,14 @@ def _desktop_version() -> str:
 
 
 def version_sync(facts: dict) -> dict:
-    """Compare Hermes plugin, shipped connector, site connector, and Desktop versions (RS52)."""
+    """The connector on the site against the one this plugin ships, and the plugin against its Desktop half.
+    The connector has its own version, so it is never compared with the plugin's."""
     plugin_ver = _plugin_version()
     shipped_ver = connector_zip_mod.CONNECTOR_VERSION
     desktop_ver = _desktop_version()
     conn = facts.get("connector")
     site_ver = str(conn.get("version")) if isinstance(conn, dict) and conn.get("version") else None
-    in_sync = (plugin_ver == shipped_ver == desktop_ver) and (site_ver is None or site_ver == shipped_ver)
+    in_sync = plugin_ver == desktop_ver and site_ver in (None, shipped_ver)
     return {
         "plugin": plugin_ver,
         "connector_shipped": shipped_ver,
@@ -66,8 +68,14 @@ def version_sync_line(ver: dict) -> str:
     base = f"versions: plugin {plugin_v}, {conn_part}, desktop {desktop_v}"
     if ver.get("in_sync"):
         return base
-    return (base + " — version mismatch; update the connector on the site (WPBrücke page → Download connector → "
-            "Plugins → Upload Plugin) and update Hermes plugin and Desktop together")
+    steps = []
+    if site_v and newer(site_v, shipped):
+        steps.append("update the connector on the site (WPBrücke page → Download connector → Plugins → Upload Plugin)")
+    elif site_v and site_v != shipped:
+        steps.append("the site's connector is newer than this plugin: update the WPBrücke plugin in Hermes")
+    if plugin_v != desktop_v:
+        steps.append("update the WPBrücke plugin again: its Desktop half has another version")
+    return f"{base}. Next: {'; '.join(steps)}"
 
 
 @dataclass(frozen=True)

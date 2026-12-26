@@ -79,23 +79,25 @@ the same version. With Hermes and Desktop on one computer, one install covers bo
   Desktop half arrives switched off; switch it on there.
 - No Hermes on the Desktop computer: Capabilities → Plugins → Install from Git with the URL; to
   update, the same with Advanced → Force reinstall. Desktop's Update button updates the server only.
-- After an update on the server, Desktop chats and the plugin's routes keep the old code: in
-  Capabilities → Plugins, switch **Agent in <profile>** off and on, then start a new chat.
+- After an update on the server, open Desktop chats keep the old code: in Capabilities → Plugins,
+  switch **Agent in <profile>** off and on, then start a new chat. The server half of the WPBrücke page
+  follows the update with the same step. If the page still behaves as before, restart Hermes once.
 - Same version in both places? Compare the Version column of `hermes plugins list` on the Desktop
   computer and `hermes -p <profile> plugins list` on the server, or run
   `git -C ~/.hermes/profiles/<profile>/plugins/wpbruecke log -1 --oneline` on each
-  (`~/.hermes/plugins/wpbruecke` for the default profile).
+  (`~/.hermes/plugins/wpbruecke` for the default profile). With a newer server, an older Desktop half
+  cannot publish, schedule, apply or mark reviewed from the desk; the page then says to update it.
 - The settings page shows the update line when Desktop talks to a Hermes on another computer.
 - The sidebar switch and position on the WPBrücke settings page are kept per Desktop, so a second
   computer starts with the defaults.
 
-**The WordPress connector** has the same version as the plugin and Desktop half (0.7.0). Keep all three
-on the same version (Hermes plugin, Desktop half, and connector on each site); `wp_doctor` reports a
-`versions:` line showing every side and flags any mismatch. Where a site's connector
-reads `not installed` or `v<x> · older than needed`, the WPBrücke page offers two buttons in
-**Settings → Connections**:
+**The WordPress connector** has its own version. It changes only when the connector itself changes, so
+it can be older than the plugin and still be the right one. Keep the plugin and the Desktop half on the
+same version, and each site on the connector this plugin ships; the `versions:` line of `wp_doctor` shows
+every side and names what to update. Where a site's connector reads `not installed` or
+`v<x> · older than needed`, the WPBrücke page offers two buttons in **Settings → Connections**:
 
-1. **Download connector**: Desktop saves `wpbruecke-connector-0.7.0.zip` to your computer.
+1. **Download connector**: Desktop saves `wpbruecke-connector-<version>.zip` to your computer.
 2. **Install in WordPress**: opens the site's `wp-admin/plugin-install.php?tab=upload`. Choose the
    zip, **Install Now**, **Activate**. Over an older connector, WordPress asks to **Replace current
    with uploaded**.
@@ -130,8 +132,10 @@ A public site without a password is added on the WPBrücke page with its address
 Hermes (`wp_sites action=add`). Hermes then reads only what the public sees.
 
 **Remove a site:** on the WPBrücke page, **Remove** revokes the application password in WordPress
-(optional), empties Site N's address and user, and deletes the site file. If emptying the fields
-fails, the page asks you to empty Site N · address and Site N · WordPress user in the settings.
+(optional), empties Site N's address and user, and deletes the site file. If WordPress does not
+revoke the password, the page stops there (a password you already revoked yourself counts as revoked when WordPress confirms it over XML-RPC): **Try again**, or **Remove anyway** and revoke it yourself
+in WordPress. If emptying the fields fails, the page asks you to empty Site N · address and Site N ·
+WordPress user in the settings.
 
 Optional extras:
 
@@ -166,8 +170,11 @@ A Subscriber can only read what the public sees.
   it to, and the desk's Publish, Schedule and Apply buttons act directly.
 - **Scheduled runs write drafts.** A recurring-draft automation you wrote in a site file writes a
   draft on that one site. It publishes only when the automation says `publish: true` and the level
-  is Publish, and then only the post that same run created. Every other unattended write (cron, webhooks, single-query runs) is refused before any
-  request.
+  is Publish, and then only the post that same run created. Every other unattended write is refused before any
+  request: cron, webhooks, single-query runs, and turns Hermes starts by itself, for example when a
+  background job finishes. In those turns Hermes asks you to confirm in a message first. The same holds
+  for their subagents, which WPBrücke recognises through `gateway.session_context.bound_turn_origin` (not
+  a documented plugin API); with `plugins.isolation: host` it cannot recognise them.
 
 **The honest limit.** Only the WordPress role holds against everything. Hermes stores the
 application password in the profile's `.env`, so anything with shell access on the Hermes host (an
@@ -202,8 +209,8 @@ login and group (from the settings), the confirmed access level, proof widths, a
 languages, pages not to touch), recurring-draft automations, its packs, design overrides, an optional
 Search Console property and an optional Coolify app for the Coolifybrücke link. Every save keeps a
 version with author and diff. Hermes cannot change a connected site's address, user, group or access
-level; changes to a connect IP, proof hosts, automations or packs ask first and are refused
-unattended.
+level; changes to a connect IP, proof hosts, the pages not to touch, automations or packs ask first
+and are refused unattended.
 
 The WPBrücke page reads its passwords fresh on each request: in the profile's plugin host process it
 asks Hermes' secret scope builder (`agent.secret_scope.build_profile_secret_scope`, not a documented
@@ -220,15 +227,15 @@ saved in the settings. WPBrücke itself talks to neither service.
 
 | Surface | What it does |
 | --- | --- |
-| **WPBrücke page** (Desktop) | One site: its desk, SEO, health and settings. Many sites: the fleet, then each site. Sidebar row "WPBrücke · N" with the items waiting for you (show switch and position on the settings page), three palette commands |
-| **Review desk** | Every draft and staged change with screenshots at 1440, 768 and 390 px, the proof's verdicts and SEO notes. Mark reviewed, ask for changes (a prefilled chat); at the Publish level Publish, Schedule and Apply, below it open WordPress |
+| **WPBrücke page** (Desktop) | One site: its desk, SEO, health and settings. Many sites: the fleet, then each site. Sidebar row "WPBrücke · N" with the items waiting for you (show switch and position on the settings page), four palette commands |
+| **Review desk** | Every draft and staged change with screenshots at 1440, 768 and 390 px, the proof's verdicts and SEO notes. Mark reviewed, ask for changes (a prefilled chat), or discard (off the desk; nothing is deleted in WordPress); at the Publish level Publish, Schedule and Apply, below it open WordPress. These three and Mark reviewed act only on the version of the draft you see: when it changed meanwhile, the page asks you to look again, and while WordPress cannot be read nothing is sent. The desk lists the open items and the 20 closed last, the older ones on a click |
 | **Proof** | A headless browser renders the page: console errors, horizontal overflow, broken same-site links, image alt text, contrast, local load time, the pixel difference against the live page. Each check answers match, differs or not proven with the reason |
 | **SEO** | Post check (title, description, headings, internal links, alt text, slug, readability in English and German), site check (indexing, sitemap, robots, home description, canonical, mobile, speed), fixes staged as drafts |
-| **Staged changes** | A change to a published post is a new draft copy that points to its source. The live post stays untouched until the copy is applied: by Hermes or the desk at the Publish level, otherwise on the connector's review screen |
+| **Staged changes** | A change to a published post is a new draft copy that points to its source. The live post stays untouched until the copy is applied: by Hermes or the desk at the Publish level, otherwise on the connector's review screen. Apply writes only what the copy changed (title, text, excerpt, address, featured image, categories, tags, SEO fields) and is refused when someone changed the live post after staging. The review screen does not carry the address, categories and tags |
 | **In chat** | `@wp:<site>/<post id>` adds a post to your message, and a draft card shows what Hermes wrote |
 | **Watchers** | `hermes wpbruecke tick` reads every site and prints only what changed: down, broken, back, slow, new update offers, items waiting. A clean tick prints nothing. See Watcher alerts below |
 | **Recurring drafts** | An automation you write in a site file ("every Monday a draft from my notes") may write drafts on that one site from a cron job named `wpbruecke:<site>:<automation id>`, and publish only with `publish: true` at the Publish level, and only the post that run created; every other unattended write is refused |
-| **Build run** (GeneratePress pack) | Brief, optional reference capture, brand, sitemap, pages as GenerateBlocks 2 / Pro (or core block) drafts, optional blog, site parts (header, footer, menus, Elements, fonts, colours, typography, identity, reading, site general), features per pack, proof, client handoff. Each step names who acts; **Build gates** default to your click (`person`) and can be switched to `automatic` on the WPBrücke page only (auto-passes run checkpoints with desk notes; never bypasses Apply, publish, cards, or unattended blocks; build-run pages always stay drafts) |
+| **Build run** (GeneratePress pack) | Brief, optional reference capture, brand, sitemap, pages as GenerateBlocks 2 / Pro (or core block) drafts, optional blog, site parts (header, footer, menus, Elements, colours, typography, identity, reading, site general), features per pack, proof, client handoff. Each step names who acts; **Build gates** default to your click (`person`) and can be switched to `automatic` on the WPBrücke page only (auto-passes run checkpoints with desk notes; never bypasses Apply, publish, cards, or unattended blocks; build-run pages always stay drafts) |
 | **Site change sets** (`wp_changeset`) | Stages site-wide settings (`identity`, `reading`, `site_general`, `custom_css`, `menu`, plus 12 GeneratePress/GB Pro kinds) in the connector. Previewed in isolation on a signed link; nothing goes live until an administrator clicks **Apply** on WPBrücke Review, with snapshot **Undo** |
 | **Capture & compare** (`wp_proof`) | Captures a public URL at desktop, tablet and mobile widths behind `net_safety` (`reference_only` or `migrate_own`) and computes weighted structural compare scores against built pages. Works on any site even without the GeneratePress pack |
 | **Builder guard** | Names the page builder of each post and keeps the body of a builder page unchanged unless its pack is on. See Page builders and packs below |
@@ -323,11 +330,11 @@ When Hermes cannot make an Elementor edit, it says why:
 know (Kadence, Spectra, Otter, ...) is refused with the block names. Hermes either keeps them, or,
 after you agree, names them in `drop_blocks`.
 
-**Packs.** A pack teaches WPBrücke one theme, page builder or plugin. 0.7.0 ships seven: the
+**Packs.** A pack teaches WPBrücke one theme, page builder or plugin. WPBrücke ships seven: the
 GeneratePress pack (full site build runs with GenerateBlocks 2 / Pro drafts, 26 presets, lossless
 edits, page layout meta, patterns, and 12 site-lane change-set kinds), the Elementor pack, the
 WooCommerce pack (simple and variable products, Germanized fields, vouchers/tickets, Publish-level
-terms, and 6 administrator-applied `wc_*` store change-set kinds), the FluentCRM pack (campaigns,
+terms, and 6 `wc_*` store change-set kinds, applied on the review screen), the FluentCRM pack (campaigns,
 double-opt-in signup forms, and card-gated list/tag creation), the Fluent Forms pack (single-step
 forms with GDPR consent, token styling, admin-saved recipients, and draft embeds), the FluentBooking
 pack (host-calendar-scoped availability schedules, event types, free slots, and calendar embeds), and
@@ -349,9 +356,14 @@ ops) show you a card every time.
 **Legal check & skeletons.** `wp_doctor` reports required legal pages, Real Cookie Banner / Complianz
 consent banner and blocker state, detected third-party processors, and remote Google Fonts without
 ever reading emails, passwords, keys, or IBANs. `wp_build action=legal_skeletons` creates draft legal
-page skeletons (`_wpbruecke_legal_skeleton=1`, `noindex,nofollow`, publish refused by both WPBrücke
-and WordPress) marked **Needs your legal text** until you paste your own legal text and click
-**My legal text is in** on WPBrücke Review.
+page skeletons marked **Needs your legal text**. With the connector 0.7.0 or newer they stay
+`noindex,nofollow`, and WPBrücke and WordPress refuse to publish them until you paste your own legal
+text and click **My legal text is in** on WPBrücke Review. Without it nothing holds them back, and
+Hermes says so. A draft that loads third-party content (a map, a video, a script) is saved with a
+warning that names the hosts and whether a consent banner with a blocker is on.
+
+WPBrücke gives no legal advice. It writes no legal text, and an empty warning list does not mean the
+site is legally complete.
 
 **Design tokens.** `wp_sites get` returns the site's colours, fonts and logo, read live from the
 theme: GeneratePress' global colours through the connector, Elementor's global colours and fonts
@@ -396,7 +408,9 @@ publish the product yourself in wp-admin → **Products**.
 **The FluentCRM pack** (free FluentCRM and FluentCRM Pro) drafts email campaigns in the site's design,
 previews them and sends test copies to the address the site's admin saved. It schedules a campaign only
 where the admin switched sending on, after a card every time. It never sends to a single contact, never
-pauses, unschedules or deletes a campaign, and never writes contacts, lists, tags or automations.
+pauses, unschedules or deletes a campaign, and never writes contacts or automations. It creates a
+signup form, a list or a tag only when the admin ticked that box on the screen below; a new list or
+tag also shows you a card each time.
 Tested with FluentCRM 3.3.5 and FluentCRM Pro 3.3.1 on WordPress 7.1.5.
 
 It needs FluentCRM and the connector 0.5.0 or newer. The Hermes user keeps its role (Contributor,
@@ -462,44 +476,121 @@ On the WPBrücke page, the site page ends with a closed **Activity** section. Op
 
 ## Disclosures
 
-- **Network calls:** to each WordPress site you add (its REST API, with the WooCommerce or FluentCRM
-  pack on also that plugin's abilities and REST routes, its pages in the proof browser,
-  and with the connector its `wpbruecke/v1` routes); to `api.wordpress.org` for the latest plugin,
-  theme and core versions (slugs only); to Google PageSpeed Insights only when you store its key; to
-  Google's token endpoint and the Search Console API only when you store a service account. No other
-  host.
-- **Child processes:** a headless Chromium (Hermes' own, or one you set) renders pages for proofs.
-  It gets a minimal environment, a throwaway profile, and may reach only the site's host plus hosts
-  you allow per site (`proof.extra_hosts`). One proof runs at a time.
-- **Background work:** none inside Hermes. The watcher runs only when you schedule
-  `hermes wpbruecke tick` as a Hermes cron job. Proof and SEO jobs started on the page run in the
-  plugin's host process and end with their result.
-- **Files:** everything is written under the plugin's data folder (site files and their versions,
-  the desk, proof screenshots, SEO reports, build runs, caches, and the write log in
-  `logs/<site>.jsonl`). Nothing outside it, except the connector zip at the path you name.
+- **Network calls.** WPBrücke contacts these hosts:
+
+  | Host | When |
+  | --- | --- |
+  | Each WordPress site you add | Its REST API (with a pack on also that plugin's abilities and routes, with the connector its `wpbruecke/v1` routes), its public home page, `robots.txt` and sitemap, and the pages a proof opens or whose links it checks |
+  | Hosts you allow per site (`proof.extra_hosts`) | The proof browser loads what the page takes from them |
+  | `api.wordpress.org` | The newest WordPress, plugin and theme versions. Only the names of the plugins and themes are sent |
+  | `downloads.wordpress.org` | GeneratePress pack only: the GenerateBlocks release zip, once per version. WPBrücke keeps one JavaScript file from it, checks it against a SHA-256 stored in the plugin, and runs it (see Child processes) |
+  | Any public web address that you or Hermes name | `action=capture`, `reference_url` and an image upload by `url`. A captured page loads its own third-party content, like in any browser. `migrate_own` also downloads its images |
+  | `www.googleapis.com` | PageSpeed Insights, only when you store its key |
+  | `oauth2.googleapis.com`, `searchconsole.googleapis.com` | Search Console, only when you store a service account |
+
+  The code also names `fonts.googleapis.com`, but no tool uses it yet: Hermes cannot upload local
+  fonts to a site. Upload them in WordPress yourself.
+- **Child processes:**
+  - A headless Chromium (Hermes' own, or one you set), started through `/bin/sh`. It renders the pages
+    of proofs and captures, one run at a time. Its environment holds the search path, the language, the
+    time zone and a temp folder, no key and no password; its profile is thrown away after the run.
+    **It always runs without Chromium's own sandbox**
+    (`--no-sandbox`), as the user Hermes runs as. A browser hole used by a page it opens could read
+    that user's files.
+  - In a proof, Chromium contacts only the site's host and the hosts you allow. In a capture it contacts
+    any public address. WPBrücke refuses private and local addresses there, but the check has gaps: a
+    host name that changes its address right after the check, WebSocket connections, and frames or
+    workers that Chromium runs in their own process are not covered. Such a page may reach services
+    on your own network. Capture only pages you trust.
+  - `node`, when it is installed and the GeneratePress pack writes styled blocks. It runs the
+    GenerateBlocks file named above and stays until Hermes exits. It gets the same short environment as
+    Chromium. Without a `node` that runs, Chromium runs that file.
+- **Background work:** no timer and no service. The watcher runs only when you schedule
+  `hermes wpbruecke tick` as a Hermes cron job. Proof and SEO jobs started on the page run in a thread
+  and end with their result. A newsletter proof serves the email to Chromium on `127.0.0.1` while it
+  runs.
+- **Files written:** the plugin's data folder holds everything WPBrücke keeps (site files and their
+  versions, the desk, proof screenshots, captures, SEO reports, build runs, caches, the GenerateBlocks
+  file in `cache/`, the connector zip for Desktop's download, and the write log in
+  `logs/<site>.jsonl`). Outside it: Chromium's throwaway profile in the system's temp folder, deleted
+  after each run; the connector zip at the path you name; and the address and user of a site in Hermes'
+  plugin settings. **Remove** on the page empties them, **Fill Site N** fills them from the site file, and
+  the first start after an update from 0.1.0 fills them once.
+- **Files read outside the data folder:**
+  - an image you or Hermes name for an upload;
+  - the profile's `config.yaml`, to see whether WPBrücke is on in this profile and to name the setting a
+    command changes. The settings guard also looks up the paths a command names, never their content;
+  - `/etc/hermes/chromium-executable-path`, where Hermes notes its own Chromium;
+  - the GenerateBlocks file named by the environment variable `WPBRUECKE_GB_STYLES_BUILDER`, only when you
+    set it. It must match the stored SHA-256.
+- **The Desktop page** talks only to Hermes, and writes the two plugin settings named above. It keeps the connection checks it has done and the setting of
+  its sidebar row in Desktop's own storage, opens links in your browser, puts a text on the clipboard when
+  the chat does not take it, and saves the connector zip where you choose.
+- **What can go live, and who decides.** Hermes writes with the WordPress user you gave it, so that user's
+  role is the limit.
+  - At the Publish level, without a further question: Hermes publishes, schedules and applies posts, pages
+    and events, and changes products and their variations, live ones included. It also puts product categories, tags
+    and attributes, venues and organizers live.
+  - At the Drafts level posts, pages, products and events stay drafts. An uploaded image can be opened by its
+    address at once, at both levels.
+  - At both levels, once an administrator ticked the box in wp-admin: fields, styling and notifications of a
+    published form (Fluent Forms, after a question each time), and event types and weekly hours of the one
+    calendar picked there (FluentBooking, without a question). A test email goes to the one address saved
+    there, without a question. A newsletter is sent only when "Schedule and send campaigns" is ticked, after a
+    question each time.
+  - Site changes wait for a click on the review screen.
 - **Credentials:** application passwords per site, an optional PageSpeed key and an optional Search
   Console service account, stored by Hermes in the profile's `.env` through the plugin settings and
   read at call time. Any secret stored for Hermes on a host can be read by an agent with shell
   access there; only the WordPress role limits what that password can do (Access levels, the
   honest limit).
-- **WordPress side:** the connector adds four roles (`wpbruecke_reader`, `wpbruecke_drafter`,
-  `wpbruecke_shop_drafter`, `wpbruecke_shop_publisher`), a REST field naming each post's page builder
-  (shown only to users who can edit that post), post meta (`_wpbruecke_description`,
-  `_wpbruecke_title`, `_wpbruecke_source`), options for its preview secret, a staged GeneratePress
-  brand, the shop roles' sync state (`wpbruecke_shop_roles`) and the FluentCRM screen's boxes
-  (`wpbruecke_fluentcrm`), the review screen and the FluentCRM screen. Its Elementor routes write
-  Elementor's own post meta on draft copies, and its apply route copies it onto a live page for a user
-  WordPress lets publish that page. Its shop route saves draft products through WooCommerce, and a
-  guard on WooCommerce's product save refuses a publish by a user who may not publish products. A
-  save on the FluentCRM screen writes the Hermes user's FluentCRM permissions (FluentCRM's own list,
-  and Pro's `_fcrm_has_role` marker) and creates a FluentCRM contact for that user; its three
-  FluentCRM routes lend FluentCRM's "Write and send emails" permission for one call each (previews
-  and test emails also "Read contacts", to render against that user's own contact) and store
-  nothing about the user. Test emails leave through the site's own mail setup. The reader role stores
-  only read rights; the connector adds the edit rights that show drafts only while it serves a REST
-  read. Deactivating it removes the reader and shop roles (on every site of a network) and takes back
-  the FluentCRM permissions its screen granted, so a reader or shop user is left with no rights at
-  all; deleting it removes every role and option it added.
+- **WordPress side, with the connector.** The connector calls no outside service. It adds:
+  - **Roles:** `wpbruecke_reader`, `wpbruecke_drafter`, `wpbruecke_shop_drafter` and
+    `wpbruecke_shop_publisher`. The reader role stores only read rights; the connector adds the edit
+    rights that show drafts only while it serves a REST read.
+  - **Screens in wp-admin:** WPBrücke Review, and Settings pages for FluentCRM, Fluent Forms,
+    FluentBooking and GeneratePress.
+  - **Data:** options and post meta whose names start with `wpbruecke_` and `_wpbruecke_` (the preview
+    secret, the staged site changes with a log of up to 200 lines and the old values of the last 20
+    applies, the ticked boxes of the screens, SEO title and description, the live post a copy belongs
+    to, the marker of a legal page without text), a REST field naming each post's page builder (shown
+    only to users who can edit that post), and staged font files in `uploads/wpbruecke-staged-fonts/`.
+  - **In the page head:** when no SEO plugin is active, the SEO title as the page's `<title>`, the SEO
+    description and Open Graph tags; and `noindex` on a legal page without text.
+  - **Abilities,** when WordPress has the Abilities API: `wpbruecke/site-facts` and
+    `wpbruecke/gp-brand-get` read, `wpbruecke/gp-brand-stage` stages colours and fonts for the review
+    screen. Every user who can edit posts may call them.
+  - **Refusals.** While it is active, WordPress refuses to publish a legal page without text, refuses every
+    write of a reader, and refuses GeneratePress Elements sent over REST by anyone but an administrator
+    (Settings, WPBrücke has the switch).
+  - **Preview links.** Whoever has a signed link sees that one draft, or the staged site changes, without
+    a login. A link ends after two hours at the latest.
+  - **Site change sets.** Hermes stages lines (site identity, reading, permalinks, language, menus,
+    Additional CSS, GeneratePress and GenerateBlocks settings and Elements, WooCommerce settings and
+    coupons). No request writes them, only a click on **Apply** by a logged-in person who holds the
+    WordPress right each line needs: usually an administrator, for the WooCommerce lines also a Shop
+    Manager. **Undo** needs the same rights and uses the saved old values.
+  - **Elementor and GeneratePress.** Its routes write Elementor's own post meta and GeneratePress' page
+    layout meta on drafts and draft copies. The Elementor apply route copies a draft onto its live page
+    for a user WordPress lets publish that page.
+  - **WooCommerce.** Its shop routes save products, variations and product terms with the rights of the
+    Hermes user, and a guard on WooCommerce's product save refuses a publish by a user who may not
+    publish products.
+  - **FluentCRM.** A save on its screen writes the Hermes user's FluentCRM permissions (FluentCRM's own
+    list, and Pro's `_fcrm_has_role` marker) and creates a FluentCRM contact for that user. Its routes
+    lend a FluentCRM permission for one call each: draft campaigns, previews, test emails, signup forms,
+    lists and tags, each only while its box is ticked. Test emails leave through the site's own mail
+    setup.
+  - **Fluent Forms and FluentBooking.** Its routes lend the plugin's own right for one call each, only
+    for the ops an administrator ticked. They refuse entries, bookings, payments and deletes.
+  - **The Events Calendar.** Its routes pass events, venues and organizers on with the rights of the
+    Hermes user and lend none.
+  - **Legal facts.** One read-only route answers which legal pages, consent plugins, third-party services
+    and Google Fonts the site has, never an email address, key or IBAN.
+  - **Removing it.** Deactivating removes the reader and shop roles (on every site of a network) and takes
+    back the FluentCRM permissions its screen granted, so a reader or shop user is left with no rights at
+    all. Deleting it removes its roles, its options (two switches of the GeneratePress page stay) and the
+    staged fonts. Its post meta stays in the database.
 - **Telemetry:** none.
 
 ## Development
