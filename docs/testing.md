@@ -100,6 +100,7 @@ read-only and names the tested range.
 | Date | Newest Elementor | Result | `ELEMENTOR_TESTED` |
 | --- | --- | --- | --- |
 | 2026-11-26 | 4.4.2 (the pinned release) | green, both pairs | 4.4.2 to 4.4.2, unchanged |
+| 2026-12-26 | 4.4.4 | green on 4.4.4 and on 4.4.3, full pair | widened to 4.4.2 to 4.4.4 |
 
 ## The hands-on test of each release
 
@@ -120,7 +121,7 @@ and one staged write on a real test site, for the gap below.
 - **FluentCRM Pro.** The Pro pair needs the Pro zip in the harness's plugins folder (no licence key);
   without it only free FluentCRM runs.
 - **Call-to-action.** The call-to-action widget comes with Elementor Pro. The harness runs the free
-  Elementor, so call-to-action edits are tested on fixtures only.
+  Elementor, and no other test edits this widget, so no test covers call-to-action edits yet.
 - **Elementor releases.** The pack is tested on the releases `ELEMENTOR_TESTED` names. A new
   Elementor release keeps pages read-only until a run on it is green and a WPBrücke release widens
   the range.

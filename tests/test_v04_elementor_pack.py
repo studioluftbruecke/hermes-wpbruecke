@@ -286,6 +286,15 @@ def test_the_drafter_edits_its_own_elementor_post_and_cannot_apply(tmp_path):
     assert applied["ok"] is False and applied["error"].startswith("level_")
 
 
+def test_a_page_on_elementor_4_4_4_is_edited_like_on_4_4_2(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, content = handlers(rt)
+    page = fake.elementor_page()
+    assert content({"site": "s", "action": "get", "type": "page", "id": page["id"]})["elementor"]["editable"] is True
+    out = stage(draft, page)
+    assert out["ok"] is True, out
+
+
 def test_outside_the_tested_range_edits_are_refused_naming_the_range(tmp_path):
     fake, rt = setup(tmp_path, version="4.5.0")
     draft, _ = handlers(rt)

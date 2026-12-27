@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-ELEMENTOR_TESTED = ("4.4.2", "4.4.2")   # lowest and highest release the harness ran green on (inclusive)
+ELEMENTOR_TESTED = ("4.4.2", "4.4.4")   # lowest and highest release the harness ran green on (inclusive)
 
 _LINK = ("link.url", "link.is_external", "link.nofollow")
 EDITABLE: dict = {

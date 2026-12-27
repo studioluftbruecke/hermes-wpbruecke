@@ -130,7 +130,7 @@ def test_a_saved_tree_with_an_element_removed_fails_the_read_back():
 
 # --- the tested range (R26) -------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("version", ["4.4.1", "4.5.0", "3.32.2", "", "4.4"])
+@pytest.mark.parametrize("version", ["4.4.1", "4.4.5", "4.5.0", "3.32.2", "", "4.4"])
 def test_a_version_outside_the_range_is_read_only_and_names_the_range(version):
     W, P = mod("packs.elementor.widgets"), mod("packs.elementor.pack")
     lo, hi = W.ELEMENTOR_TESTED
@@ -144,9 +144,9 @@ def test_a_version_outside_the_range_is_read_only_and_names_the_range(version):
     assert all(not el["editable"] for el in view["elements"][0]["elements"])
 
 
-def test_the_tested_release_is_open():
-    W = mod("packs.elementor.widgets")
-    assert W.ELEMENTOR_TESTED[0] == "4.4.2" and W.untested_reason("4.4.2") is None
+@pytest.mark.parametrize("version", ["4.4.2", "4.4.3", "4.4.4"])
+def test_the_tested_releases_are_open(version):
+    assert mod("packs.elementor.widgets").untested_reason(version) is None
 
 
 # --- links, images, values --------------------------------------------------------------------------------

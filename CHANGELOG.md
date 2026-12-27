@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3
+
+The WordPress connector stays at 0.7.1, and the Desktop half did not change.
+
+- **Elementor pages can be edited again on Elementor 4.4.3 and 4.4.4.** WPBrücke accepted only Elementor 4.4.2, so after an Elementor update the texts, links and images of Elementor pages were read-only for Hermes. On a real WordPress, test runs staged, proved and applied a heading and a text edit on each of the two releases. Buttons, images and icon lists were staged, applied and checked on the live page on 4.4.4. No test covers edits of the call-to-action widget yet; the README says so now. On any other release these pages stay read-only, and Hermes names the tested range.
+- **The README shows today's interface.** It has pictures of the review desk, a draft in the chat, staged site changes and the connection check. The button on WPBrücke Review is now called by its real name, **Apply copy to live post**, also in what Hermes tells you.
+
 ## 0.7.2
 
 Update all three halves together: Hermes plugin, Desktop half and WordPress connector 0.7.1.

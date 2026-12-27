@@ -8,6 +8,8 @@ Hermes writes blog posts and page changes, proves every change in a real browser
 widths, checks SEO, and puts each result on a review desk. It sends a newsletter only on a site whose
 admin switched sending on in FluentCRM, and only after you approve a card for that send.
 
+![The review desk in Hermes Desktop: a changed Workshops page with the live page and the staged page side by side, and below them six green match checks from a real browser run](docs/screenshot-1.png)
+
 It works on plain WordPress over the core REST API and an application password. No paid plugin or
 licence is needed. An optional companion WordPress plugin (the WPBrücke connector) adds a read-only
 role, a drafts-with-images role, draft screenshots, SEO fields and a review screen. Theme and page
@@ -31,6 +33,9 @@ Ask in a chat. Hermes picks the tool, and the WordPress role of its user sets th
   connector version, the packs and what stays dark and why.
 - "Write a blog draft about our summer workshop in the site's tone, and prove it." A draft, its
   screenshots at three widths with the proof's checks, and an item on the review desk.
+
+  ![A Hermes chat that asks for a blog draft about a bowl workshop. The answer is a card with a picture of the draft, four green match checks and the buttons Open on the desk and Open in WordPress](docs/screenshot-2.png)
+
 - "On the Elementor page Workshops, change the heading to 'Summer workshop on 12 July' and the text
   below it to 'Booking opens on Monday. There are twelve places.' Show me the proof." With the
   Elementor pack on, Hermes stages a copy of the page with both edits and proves the copy. The live
@@ -39,9 +44,9 @@ Ask in a chat. Hermes picks the tool, and the WordPress role of its user sets th
   ![An Elementor test page before the edit, with "Original heading" and "Original text"](docs/elementor-before.webp)
 
 - "Apply it." At the Publish level Hermes puts the copy on the live page. Below that level you open
-  the review screen from the desk and click **Apply copy to the live post** yourself:
+  the review screen from the desk and click **Apply copy to live post** yourself:
 
-  ![The connector's review screen in wp-admin: the draft copy next to the live page, and the Apply copy to the live post button](docs/review-apply.webp)
+  ![The connector's review screen in wp-admin: a table for the draft copy next to one for the live post it changes, and below them the button Apply copy to live post](docs/review-apply.webp)
 
   The live page then shows the new heading and text to every visitor, without a cache clear:
 
@@ -123,6 +128,8 @@ free group, Site 1 to Site 16.
    do ("Connected as hermes at example.com. WordPress lets this user write drafts with images.
    Hermes will do exactly that."). Click **Confirm**. Apart from the connection check, nothing uses
    the password before you confirm.
+
+   ![The Connections page for claykiln.example, marked Unconfirmed. It says that WordPress lets the user hermes write drafts with images and that Hermes will do exactly that, with the buttons Confirm and Remove](docs/screenshot-4.png)
 
 When the check fails, the page names the cause and the next step: a wrong user or password, a web
 server that drops the login header (the `.htaccess` line to add), application passwords turned
@@ -246,6 +253,11 @@ saved in the settings. WPBrücke itself talks to neither service.
 | **Connector** (WordPress plugin) | Reader role (read-only, enforced by WordPress), drafter role, two shop roles with a publish guard on WooCommerce's product save, the FluentCRM screen and its routes, signed preview links so drafts can be screenshotted, the SEO description printed in the page head, update counts, the page builder of each post, Elementor routes (read, stage, save, apply), the review screen where your own click publishes, schedules or applies a staged copy |
 | **Tools** | `wp_doctor`, `wp_sites`, `wp_content`, `wp_draft`, `wp_desk`, `wp_proof`, `wp_seo`, `wp_build`, `wp_changeset`, `wp_pack` (plugin packs: list, describe and run the ops a pack declares, through the plugin's own abilities on WordPress 6.9 or newer or a connector route; only on a site whose site file switches the pack on, inside the site's level, and with a card every time for ops that ask for one) |
 
+A site change set waits on WPBrücke Review in WordPress. Each line shows its value before and after, and
+nothing is live until a person with the WordPress rights for it, usually an administrator, applies it:
+
+![Staged site changes in the WordPress admin: a tagline, one line of CSS and a 10% coupon, each with its value before and after, and the buttons Apply all and Apply selected](docs/screenshot-3.png)
+
 ## Watcher alerts
 
 `hermes wpbruecke watch-setup` prints the `hermes cron create` line for the watcher. Each tick prints
@@ -297,10 +309,10 @@ read-only. The WPBrücke page shows such a builder on a site as **Divi · no pac
 **The Elementor pack.** It changes texts, links and images of existing heading, text editor, button,
 image, icon list and call-to-action widgets, through a staged copy. It never adds, removes or moves
 an element and never creates an Elementor page. Every other widget and every V4 atomic element
-(Elementor 4's new elements) stays read-only. It is tested on Elementor 4.4.2. On another Elementor
-release every Elementor page body stays read-only, and Hermes names the tested range; a later
+(Elementor 4's new elements) stays read-only. It is tested on Elementor 4.4.2 to 4.4.4. On another
+Elementor release every Elementor page body stays read-only, and Hermes names the tested range; a later
 WPBrücke release widens it once a test run on the new Elementor is green. Call-to-action is an
-Elementor Pro widget and is tested on recorded pages only.
+Elementor Pro widget, and no test covers its edits yet: look at the staged copy before it goes live.
 
 To use it, the site needs Elementor and the connector 0.4.0 or newer. Switch the pack on with
 `packs: {elementor: true}` in the site file, or by asking Hermes (you get a card). Then:
@@ -310,7 +322,7 @@ To use it, the site needs Elementor and the connector 0.4.0 or newer. Switch the
    its data (page template and featured image included) and saves through Elementor's own save, so
    revisions and Elementor's CSS stay right. The live page does not change.
 3. `wp_proof` screenshots the copy through a signed preview link, with its own CSS and template.
-4. At the Publish level Hermes applies the copy; below it, you click **Apply copy to the live post** on the review
+4. At the Publish level Hermes applies the copy; below it, you click **Apply copy to live post** on the review
    screen. Either way the live page gets the layout, Elementor's caches for it are cleared, and the
    copy goes to the trash.
 
