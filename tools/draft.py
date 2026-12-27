@@ -73,7 +73,10 @@ SCHEMA = {
         "site whose Elementor pack is on changes through elementor_edits instead of content (update on a draft, "
         "stage on a published page; read the element ids and editable paths with wp_content get first): texts, "
         "links and images of existing heading, text-editor, button, image, icon-list and call-to-action widgets "
-        "only; anything else is refused with the pack's scope. A content change that "
+        "only; anything else is refused with the pack's scope. When notes say that WPBrücke has not been tested with the "
+        "site's Elementor release yet, tell the person and let them look at the staged copy before apply. When the site took such a release after the copy was "
+        "staged, apply is refused once (elementor_new_release): nothing went live, tell the person, and apply again "
+        "once they looked. A content change that "
         "would drop blocks of plugins WPBrücke does not know (Kadence, Spectra, ...) is refused (unknown_blocks) "
         "unless drop_blocks names them. These act without asking; each answer carries WordPress' read-back (status, "
         "date, content hash). Every write lands on the review desk; run wp_proof on the desk item next. Scheduled "
@@ -150,6 +153,7 @@ class Plan:
     needs_card: bool
     why_card: str
     lines: list = field(default_factory=list)
+    shown: Optional[str] = None   # a person's click: the untested Elementor release the page named, "" for none
 
     def signature(self) -> str:
         import json
@@ -570,7 +574,7 @@ def _review_gap(body: dict) -> list:
 def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, trace: dict,
                created_by: str) -> Optional[dict]:
     """update or stage of an Elementor page through the Elementor pack, or None for the core path (another
-    builder, the pack off without elementor_edits, set_seo, an untested Elementor release without edits)."""
+    builder, the pack off without elementor_edits, set_seo, an Elementor release the pack does not edit on, without edits)."""
     args, site = p.args, p.site
     ptype, pid = str(args.get("type") or "post"), int(args["id"])
     what = f"{ptype} {pid}"
@@ -652,9 +656,11 @@ def _elementor(p: Plan, client, desk: Desk, live: dict, body: dict, out: dict, t
         if core or edits or asked:
             item = mark_changed(desk, item)
         out.update(wp_id=pid, status=post.get("status"), desk_item=item["id"], links=item["links"])
+    item = el_pack.note_on_desk(desk, item, final.version, told=True)
+    untested = next((n["text"] for n in item["notes"] if n.get("elementor")), None)
     out["elementor"] = {"edited": [f"{e['element_id']} {path}" for e in edits for path in e["set"]],
                         "hash": final.hash, "template": final.template, "read_back": bool(result) or None}
-    notes = []
+    notes = [untested] if untested else []
     if result and result["filtered"]:
         notes.append("WordPress stored these values differently from what was sent (its filter for this user, or "
                      f"a normalised URL): {', '.join(result['filtered'])}; wp_content get shows what it holds")
@@ -985,6 +991,25 @@ def _delete_copy(client, route: str, copy_id: int) -> bool:
     return False
 
 
+def _refuse_unseen_release(desk: Desk, p: Plan, item: Optional[dict], version: str) -> None:
+    """The site took an untested Elementor release after the copy was staged. Hermes' apply is refused once per release,
+    a person's click while the page did not show the note."""
+    note = el_widgets.patch_note(version)
+    if not note or item is None:
+        return
+    release, hermes = str(version).strip(), p.shown is None
+    seen = release in item.get("elementor_told", []) if hermes else release == p.shown
+    item = el_pack.note_on_desk(desk, item, version, told=hermes)
+    if seen:
+        return
+    if hermes:
+        raise Refused("elementor_new_release", f"{note} Nothing went live and "
+                      "nothing was sent. Tell the person, and let them look at the staged copy (its proof and desk item "
+                      f"{item['id']}) first. Hermes is refused once per release, so a second apply goes through.")
+    raise Refused("elementor_new_release", f"{note} This page did not show that yet when you clicked. Nothing was sent. "
+                  "Look at the staged copy, then click again.")
+
+
 def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: dict, item: Optional[dict],
                      trace: dict) -> dict:
     """The agent's apply of a staged Elementor copy: the connector's apply route (the same PHP function as the
@@ -997,8 +1022,12 @@ def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: 
     if _changed_refs(item, copy, live, elementor=True) and _moved(item, copy, live, keys=("refs",)):
         _refuse_moved(f"the copy {copy_id}", source)
     _refuse_layout(client, p.site, copy_id, source)
+    if item is None and el_widgets.patch_note(copy_doc.version):   # the refusal below is remembered on the item
+        item = _item_for(desk, p.site, str(p.args.get("type") or "post"), copy, "staged_edit", "hermes", copy)
+    _refuse_unseen_release(desk, p, item, copy_doc.version)
     res = el_pack.apply(client, copy_id)
-    notes: list = []
+    untested = el_widgets.patch_note(copy_doc.version, "Look at the live page now.")
+    notes: list = [untested] if untested else []
     try:
         live_doc = el_pack.read(client, source)
         after_post = client.get(f"{route}/{source}", context="edit")
@@ -1011,7 +1040,7 @@ def _elementor_apply(client, desk: Desk, p: Plan, route: str, copy: dict, live: 
         if item is not None:
             item = desk.mark_applied(item["id"])
         return {"wp_id": source, "copy_id": copy_id, "applied_fields": ["elementor", "excerpt", "title"],
-                "confirmed": False, "notes": [note],
+                "confirmed": False, "notes": [note, *([untested] if untested else [])],
                 **({"desk_item": item["id"], "desk_state": item["state"]} if item is not None else {})}
     landed, missing = _landed(rest, before, after_post, notes) if rest else ([], [])
     if missing:

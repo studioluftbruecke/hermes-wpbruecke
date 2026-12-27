@@ -34,6 +34,7 @@ STATES = ("waiting", "changes_requested", "reviewed", "publish_requested", "publ
 OPEN = ("waiting", "changes_requested", "reviewed", "publish_requested")
 STAGED = ("staged_edit", "seo_fix")
 ACTORS = ("hermes", "person")
+RELEASE = "+elementor-"   # in version()
 TRANSITIONS = {
     ("waiting", "review"): ("reviewed", ("person",)),
     ("waiting", "changes"): ("changes_requested", ("person",)),
@@ -66,9 +67,20 @@ def campaign_link(site_url: str, campaign_id: Any) -> str:
 
 
 def version(item: dict) -> str:
-    """Which text of the draft this item stands for: the page shows one version and publishes only that one.
-    WordPress' modified time covers an edit made there, the counter one Hermes made in the same second."""
-    return f"{int(item.get('revision') or 0)}-{item.get('live_modified') or 'unread'}"
+    """What the page shows of this item: the draft's text (WordPress' modified time covers an edit made there, the
+    counter one Hermes made in the same second) and the untested Elementor release its note names. A click counts
+    only for the text shown; an apply also checks the release (tools/draft.py)."""
+    named = next((n["elementor"] for n in item.get("notes") or [] if n.get("elementor")), "")
+    return f"{int(item.get('revision') or 0)}-{item.get('live_modified') or 'unread'}" + (f"{RELEASE}{named}" if named else "")
+
+
+def same_text(shown: str, item: dict) -> bool:
+    return shown.partition(RELEASE)[0] == version(item).partition(RELEASE)[0]
+
+
+def shown_release(shown: str) -> str:
+    """The untested Elementor release a page with this version named; "" for none."""
+    return shown.partition(RELEASE)[2]
 
 
 def _held(post: dict) -> Optional[dict]:
@@ -214,6 +226,23 @@ class Desk:
             item["notes"].append({"at": now_iso(), "by": by, "text": str(text)[:2000]})
             item["updated_at"] = now_iso()
             self.store.write_json(self._path(item_id), item)
+        return item
+
+    def name_release(self, item_id: str, release: str, text: Optional[str], told: bool = False) -> dict:
+        """At most one note names the untested Elementor ``release`` the site runs now; ``text`` None: a tested one,
+        so an older note goes. ``told``: Hermes got the note in an answer, which lets its apply through."""
+        with self.store.lock("desk"):
+            item = self.require(item_id)
+            before = json.dumps(item)
+            if not text or not any(n.get("elementor") == release for n in item["notes"]):
+                item["notes"] = [n for n in item["notes"] if not n.get("elementor")]
+                if text:
+                    item["notes"].append({"at": now_iso(), "by": "hermes", "text": text, "elementor": release})
+            if text and told and release not in item.get("elementor_told", []):
+                item["elementor_told"] = [*item.get("elementor_told", []), release]
+            if json.dumps(item) != before:
+                item["updated_at"] = now_iso()
+                self.store.write_json(self._path(item_id), item)
         return item
 
     def sync_live(self, item_id: str, wp_status: Optional[str], exists: bool = True, applied: bool = False,

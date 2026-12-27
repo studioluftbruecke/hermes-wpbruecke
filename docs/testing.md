@@ -21,7 +21,7 @@ answer, the refusal and its code, and the requests that were or were not sent. A
   checked, the `packs` field guarded.
 - The Elementor pack (`test_v04_elementor_model.py`, `test_v04_elementor_pack.py`): the tree and its
   editable marks, each refusal (`elementor_read_only`, `elementor_structure`, `elementor_dynamic`,
-  `elementor_untested`, `elementor_scope`, `drafter_page`), the read-back hash, and design tokens
+  `elementor_untested`, `elementor_scope`, `drafter_page`), the note on an untested patch release, the read-back hash, and design tokens
   from Elementor's globals. One fixture is the tree a real Elementor 4.4.2 answered in the
   Playground harness (`fixtures/elementor/harness-v3-page.json`).
 - The write log and the scrubber (`test_v04_log.py`, `test_v04_redact.py`): no password,
@@ -91,11 +91,21 @@ at a time: the harness waits for a shared lock and holds it until it stops.
 | `test_harness_fluentcrm.py` (the full pair; `WPB_FCRM_PRO=1` adds FluentCRM Pro) | 7.1.5 on PHP 8.3 with FluentCRM 3.3.5 (and Pro 3.3.1) | Until the screen is saved the pack runs nothing and names it. With the default boxes a draft in the site's design opens as blocks in FluentCRM's editor and its proof renders at 600 and 390 px. Every direct FluentCRM write and send path refuses the Hermes user after each route call. The test mail reaches the saved address only. Schedule is refused without its box, and with it shows a card every time. Deactivating the connector takes the grants back and keeps a second user's |
 
 **The newest Elementor.** Set `ELEMENTOR=latest` (or a release number) to boot Elementor's
-newest release from wordpress.org instead of the pin. On such a run a release outside
-`ELEMENTOR_TESTED` (`packs/elementor/widgets.py`) counts as tested for that run only. A green run
-is the evidence that widens the range in the next release; a red run leaves the range as it is,
-and this page records what failed. Outside the range the pack keeps every Elementor page body
-read-only and names the tested range.
+newest release from wordpress.org instead of the pin. A green run is the evidence that widens
+`ELEMENTOR_TESTED` (`packs/elementor/widgets.py`) in the next release; a red run leaves the range as it
+is, and this page records what failed. What the pack does on the release a site runs:
+
+- **In the range:** it edits.
+- **A newer patch release of the same series** (4.4.5, 4.4.10 or 4.4.4.1 while the range ends at 4.4.4): it
+  edits, and `wp_content get`, `stage`, `update`, `apply` and the review desk say that WPBrücke has not
+  been tested with that release yet. When the site took the release after a copy was staged, the first apply is
+  refused. The widget probe of the development repository checks both.
+- **Any other release** (4.5.0, 4.4.1, a beta or a release candidate, a version it cannot read): every
+  Elementor page body is read-only, and the refusal names the range. A run on such a release number counts
+  it as tested for that run only.
+
+Set `WPB_ELEMENTOR_TESTED=4.4.2-4.4.3` to change the range for one run. That is how the note is proven on
+an Elementor that is already out.
 
 | Date | Newest Elementor | Result | `ELEMENTOR_TESTED` |
 | --- | --- | --- | --- |
@@ -122,9 +132,13 @@ and one staged write on a real test site, for the gap below.
   without it only free FluentCRM runs.
 - **Call-to-action.** The call-to-action widget comes with Elementor Pro. The harness runs the free
   Elementor, and no other test edits this widget, so no test covers call-to-action edits yet.
-- **Elementor releases.** The pack is tested on the releases `ELEMENTOR_TESTED` names. A new
-  Elementor release keeps pages read-only until a run on it is green and a WPBrücke release widens
-  the range.
+- **Elementor releases.** The pack is tested on the releases `ELEMENTOR_TESTED` names. On a newer patch
+  release of that series it edits before any test ran there, and says so. The read-back after each save
+  refuses a changed layout and names each text, address or alt text that was stored differently. It does
+  not name a changed link option (new tab, nofollow) or image id. A page that saves well and looks wrong
+  shows only on the staged copy.
+  The review screen in WordPress does not show the note. A bigger step keeps pages read-only until a run
+  on it is green and a WPBrücke release widens the range.
 - **A Playground artifact.** Playground's workers share files with a short lag. A file that was
   deleted and written again, such as an Elementor CSS file after a stage, can answer 500 from
   another worker for a moment. The harness helpers repeat an anonymous read up to three times. A

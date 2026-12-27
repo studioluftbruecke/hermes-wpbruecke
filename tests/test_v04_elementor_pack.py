@@ -295,13 +295,262 @@ def test_a_page_on_elementor_4_4_4_is_edited_like_on_4_4_2(tmp_path):
     assert out["ok"] is True, out
 
 
-def test_outside_the_tested_range_edits_are_refused_naming_the_range(tmp_path):
-    fake, rt = setup(tmp_path, version="4.5.0")
+# --- a newer patch release of the tested series: edits work, with a note ---------------------------------------
+
+UNTESTED = "WPBrücke has not been tested with Elementor 4.4.5 yet."
+
+
+def desk_page(rt, item):
+    """What GET /desk/{id} gives the page: (the texts of the item's notes, the version on screen)."""
+    status, body = mod("api").desk_item(rt, item)
+    assert status == 200
+    return [n["text"] for n in body["item"]["notes"]], body["version"]
+
+
+def test_an_untested_patch_release_is_named_when_read_staged_and_applied(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, content = handlers(rt)
+    page = fake.elementor_page()
+    got = content({"site": "s", "action": "get", "type": "page", "id": page["id"]})["elementor"]
+    assert got["editable"] is True and got["note"].startswith(UNTESTED)
+    staged = stage(draft, page)
+    assert staged["ok"] is True, staged
+    assert f"{UNTESTED} Look at the staged copy before it goes live." in staged["notes"]
+    again = draft({"site": "s", "action": "update", "type": "page", "id": staged["wp_id"],
+                   "elementor_edits": heading_edit("Second")})
+    assert any(n.startswith(UNTESTED) for n in again["notes"])
+    ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+    assert ap["confirmed"] is True and f"{UNTESTED} Look at the live page now." in ap["notes"], ap
+    assert fake.tree(page["id"])[0]["elements"][0]["settings"]["title"] == "Second"
+
+
+def test_the_desk_names_an_untested_patch_release_once_and_the_click_answers_it(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    staged = stage(draft, page, note="New heading, as asked")
+    draft({"site": "s", "action": "update", "type": "page", "id": staged["wp_id"], "elementor_edits": heading_edit("Second")})
+    desk_page(rt, staged["desk_item"])
+    texts, version = desk_page(rt, staged["desk_item"])
+    assert texts == ["New heading, as asked", f"{UNTESTED} Look at the staged copy before it goes live."]
+    status, out = mod("api").desk_act(rt, staged["desk_item"], "apply", {"version": version})
+    assert status == 200 and out["confirmed"] and f"{UNTESTED} Look at the live page now." in out["notes"], out
+
+
+def test_the_desk_says_it_when_the_site_took_the_new_release_after_staging(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, _ = handlers(rt)
+    staged = stage(draft, fake.elementor_page())
+    assert desk_page(rt, staged["desk_item"])[0] == []
+    fake.version = "4.4.5"
+    texts, version = desk_page(rt, staged["desk_item"])
+    assert [t.startswith(UNTESTED) for t in texts] == [True]
+    assert mod("api").desk_act(rt, staged["desk_item"], "apply", {"version": version})[0] == 200
+
+
+def staged_before_the_update(tmp_path, to="4.4.5"):
+    """A copy staged on a tested release; then the site takes ``to``."""
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    staged = stage(draft, page)
+    fake.version = to
+    return fake, rt, page, staged, lambda: draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+
+
+def live_heading(fake, page):
+    return fake.tree(page["id"])[0]["elements"][0]["settings"]["title"]
+
+
+def notes_of(rt, item):
+    return [n["text"] for n in mod("desk").Desk(rt.store).require(item)["notes"]]
+
+
+def test_hermes_apply_is_refused_once_when_the_site_took_an_untested_release_after_staging(tmp_path):
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path)
+    since = len(fake.requests)
+    out = apply()
+    assert out["ok"] is False and out["error"] == "elementor_new_release" and out["sent"] is False, out
+    for said in (UNTESTED, "Nothing went live", "Tell the person", "staged copy", "second apply goes through"):
+        assert said in out["message"], out["message"]
+    assert writes(fake, since) == [] and live_heading(fake, page) == "Original heading"
+    assert notes_of(rt, staged["desk_item"]) == [f"{UNTESTED} Look at the staged copy before it goes live."]
+    again = apply()
+    assert again["confirmed"] is True and live_heading(fake, page) == "New heading", again
+
+
+def test_a_further_untested_release_refuses_once_more_and_a_known_one_does_not(tmp_path):
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path)
+    assert apply()["error"] == "elementor_new_release"
+    fake.version = "4.4.6"
+    out = apply()
+    assert out["error"] == "elementor_new_release" and "4.4.6" in out["message"]
+    assert [("4.4.5" in t, "4.4.6" in t) for t in notes_of(rt, staged["desk_item"])] == [(False, True)]
+    fake.version = "4.4.5"
+    assert apply()["confirmed"] is True
+
+
+def test_a_copy_staged_on_one_untested_release_is_refused_once_on_the_next(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, _ = handlers(rt)
+    staged = stage(draft, fake.elementor_page())
+    fake.version = "4.4.6"
+    ap = {"site": "s", "action": "apply", "item": staged["desk_item"]}
+    assert draft(ap)["error"] == "elementor_new_release" and draft(ap)["confirmed"] is True
+
+
+def test_an_update_that_carried_the_note_is_enough(tmp_path):
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path)
+    draft, _ = handlers(rt)
+    out = draft({"site": "s", "action": "update", "type": "page", "id": staged["wp_id"], "elementor_edits": heading_edit("Second")})
+    assert any(n.startswith(UNTESTED) for n in out["notes"])
+    assert apply()["confirmed"] is True and live_heading(fake, page) == "Second"
+
+
+def test_the_note_the_person_saw_on_the_desk_does_not_count_as_told_to_hermes(tmp_path):
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path)
+    desk_page(rt, staged["desk_item"])
+    assert apply()["error"] == "elementor_new_release" and apply()["confirmed"] is True
+
+
+def test_a_copy_without_a_desk_item_is_refused_once_too(tmp_path):
+    fake, rt, page, staged, _ = staged_before_the_update(tmp_path)
+    mod("desk").Desk(rt.store)._path(staged["desk_item"]).unlink()
+    draft, _ = handlers(rt)
+    ap = {"site": "s", "action": "apply", "type": "page", "id": staged["wp_id"]}
+    out = draft(ap)
+    assert out["error"] == "elementor_new_release" and live_heading(fake, page) == "Original heading"
+    assert draft(ap)["confirmed"] is True
+
+
+def click(rt, item, version):
+    return mod("api").desk_act(rt, item, "apply", {"version": version})
+
+
+def test_a_click_on_a_page_opened_before_the_update_is_refused_until_the_page_shows_the_note(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    item = stage(draft, page)["desk_item"]
+    _, opened = desk_page(rt, item)
+    fake.version = "4.4.5"
+    since = len(fake.requests)
+    for _ in range(2):   # the page still shows the old state, so a second click does not count either
+        status, out = click(rt, item, opened)
+        assert status == 409 and out["error"] == "elementor_new_release" and UNTESTED in out["message"], out
+        assert "Nothing was sent" in out["message"] and "second apply" not in out["message"]
+    assert writes(fake, since) == [] and live_heading(fake, page) == "Original heading"
+    texts, shown = desk_page(rt, item)
+    assert texts == [f"{UNTESTED} Look at the staged copy before it goes live."]
+    status, out = click(rt, item, shown)
+    assert status == 200 and out["confirmed"], out
+
+
+def test_a_refusal_hermes_got_does_not_cover_a_click_on_an_older_page(tmp_path):
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path)
+    fake.version = "4.4.4"
+    _, opened = desk_page(rt, staged["desk_item"])
+    fake.version = "4.4.5"
+    assert apply()["error"] == "elementor_new_release"
+    assert click(rt, staged["desk_item"], opened)[0] == 409 and live_heading(fake, page) == "Original heading"
+
+
+def test_a_click_is_refused_when_the_page_could_not_read_the_release(tmp_path):
+    fake, rt, page, staged, _ = staged_before_the_update(tmp_path)
+    route = ("GET", f"/wp-json/wpbruecke/v1/elementor/{staged['wp_id']}")
+    fake.routes[route] = fake.j(500, {"code": "x", "message": "busy"})
+    texts, opened = desk_page(rt, staged["desk_item"])
+    del fake.routes[route]
+    status, out = click(rt, staged["desk_item"], opened)
+    assert texts == [] and status == 409 and UNTESTED in out["message"], out
+    assert click(rt, staged["desk_item"], desk_page(rt, staged["desk_item"])[1])[0] == 200
+
+
+def test_back_on_a_tested_release_the_note_leaves_and_nothing_is_refused(tmp_path):
+    fake, rt, page, staged, _ = staged_before_the_update(tmp_path)
+    _, shown = desk_page(rt, staged["desk_item"])
+    fake.version = "4.4.4"
+    status, out = click(rt, staged["desk_item"], shown)
+    assert status == 200 and out["confirmed"] and "notes" not in out, out
+    fake, rt, page, staged, apply = staged_before_the_update(tmp_path / "two")
+    apply()
+    fake.version = "4.4.4"
+    assert desk_page(rt, staged["desk_item"])[0] == []
+    assert apply()["confirmed"] is True
+
+
+def test_the_note_on_a_draft_leaves_on_a_tested_release_too(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page(status="draft")
+    out = draft({"site": "s", "action": "update", "type": "page", "id": page["id"], "elementor_edits": heading_edit()})
+    mod("desk").Desk(rt.store).note(out["desk_item"], "hermes", "As asked")
+    assert len(desk_page(rt, out["desk_item"])[0]) == 2
+    fake.version = "4.4.4"
+    assert desk_page(rt, out["desk_item"])[0] == ["As asked"]
+
+
+@pytest.mark.parametrize("staged_on, applied_on", [("4.4.2", "4.4.4"), ("4.4.4", "4.4.2"), ("4.4.4", "4.4.4")])
+def test_a_tested_release_never_refuses(tmp_path, staged_on, applied_on):
+    fake, rt = setup(tmp_path, version=staged_on)
+    draft, _ = handlers(rt)
+    for person in (False, True):
+        item = stage(draft, fake.elementor_page())["desk_item"]
+        _, opened = desk_page(rt, item)
+        fake.version = applied_on
+        out = click(rt, item, opened)[1] if person else draft({"site": "s", "action": "apply", "item": item})
+        assert out["confirmed"] is True and "notes" not in out, out
+
+
+def test_a_draft_that_was_never_live_is_named_a_draft_in_the_note(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page(status="draft")
+    out = draft({"site": "s", "action": "update", "type": "page", "id": page["id"], "elementor_edits": heading_edit()})
+    assert out["notes"] == [f"{UNTESTED} Look at the draft before it goes live."]
+    assert desk_page(rt, out["desk_item"])[0] == out["notes"]
+
+
+def test_an_apply_wordpress_does_not_answer_afterwards_still_names_the_release(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.5")
+    draft, _ = handlers(rt)
+    staged = stage(draft, fake.elementor_page())
+    real = fake.post_route
+    fake.post_route = lambda m, t, i, b: fake.j(500, {"code": "x", "message": "db gone"}) \
+        if m == "GET" and fake.posts[staged["wp_id"]]["status"] == "trash" else real(m, t, i, b)
+    ap = draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+    assert ap["confirmed"] is False and "is applied" in ap["notes"][0] and ap["notes"][1].startswith(UNTESTED)
+
+
+def test_a_tested_release_leaves_no_note_anywhere(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, content = handlers(rt)
+    page = fake.elementor_page()
+    assert "note" not in content({"site": "s", "action": "get", "type": "page", "id": page["id"]})["elementor"]
+    staged = stage(draft, page)
+    assert "notes" not in staged and desk_page(rt, staged["desk_item"])[0] == []
+    assert "notes" not in draft({"site": "s", "action": "apply", "item": staged["desk_item"]})
+
+
+def test_apply_is_refused_when_the_site_took_a_bigger_step_after_staging(tmp_path):
+    fake, rt = setup(tmp_path, version="4.4.4")
+    draft, _ = handlers(rt)
+    page = fake.elementor_page()
+    before = fake.tree(page["id"])
+    staged = stage(draft, page)
+    fake.version = "4.5.0"
+    assert draft({"site": "s", "action": "apply", "item": staged["desk_item"]})["error"] == "elementor_untested"
+    assert fake.tree(page["id"]) == before
+
+
+@pytest.mark.parametrize("version", ["4.5.0", "4.4.5-beta1", "4.4.4-beta1", "4.4.1", "dev"])
+def test_outside_the_tested_range_edits_are_refused_naming_the_range(tmp_path, version):
+    fake, rt = setup(tmp_path, version=version)
     draft, _ = handlers(rt)
     page = fake.elementor_page()
     n = len(fake.requests)
     out = stage(draft, page)
-    assert out["error"] == "elementor_untested" and "4.4.2" in out["message"] and "4.5.0" in out["message"]
+    assert out["error"] == "elementor_untested" and "4.4.2" in out["message"] and version in out["message"]
     assert writes(fake, n) == []
     title = draft({"site": "s", "action": "stage", "type": "page", "id": page["id"], "title": "Renamed"})
     assert title["ok"] and ("POST", "stage", page["id"]) not in fake.calls

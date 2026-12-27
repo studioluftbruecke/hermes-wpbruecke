@@ -533,6 +533,8 @@ const SCENARIOS = {
   'desk-review': { hash: '/wpbruecke?view=desk', desk: true },
   'desk-partial': { hash: '/wpbruecke?view=desk', desk: true },
   'desk-notes': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-elementor': { hash: '/wpbruecke?view=desk', desk: true },
+  'desk-elementor-late': { hash: '/wpbruecke?view=desk', desk: true },
   'desk-back': { hash: '/wpbruecke?view=desk', desk: true },
   'desk-profile': { hash: '/wpbruecke?view=desk', desk: true },
   'desk-unknown': { hash: '/wpbruecke?view=desk&item=item-20260101-000000-000000', desk: true },
@@ -559,7 +561,7 @@ export const CASES = [
   'desk-states/with', 'desk-home/with', 'desk-poll/with', 'desk-changed/with', 'build-poll/with',
   'desk-older/with', 'desk-discard/with', 'draft-card/with',
   'remove-refused/with', 'remove-retry/with', 'remove-by-hand/with', 'build-switch/with',
-  'desk-review/with', 'desk-partial/with', 'desk-notes/with', 'desk-back/with', 'desk-profile/with', 'desk-unknown/with',
+  'desk-review/with', 'desk-partial/with', 'desk-notes/with', 'desk-elementor/with', 'desk-elementor-late/with', 'desk-back/with', 'desk-profile/with', 'desk-unknown/with',
   'desk-outage/with', 'desk-blip/with', 'desk-elsewhere/with', 'desk-past-date/with'
 ]
 
@@ -772,6 +774,35 @@ const DESK_CASES = {
       await settle()
       check('a note is shown with Applied', text(one('act-done')).startsWith('Applied.') && text(one('act-done')).includes('is still in WordPress; delete it there'), text(one('act-done')))
       check('and is no warning', String(one('act-done').props.className).includes('wpb-info'))
+    }
+  },
+  'desk-elementor': {
+    before: step => step('elementor', { on: '4.4.5' }),
+    run: async ({ check }) => {
+      check('the untested release is named beside Apply', one('apply') && text(one('detail')).includes('not been tested with Elementor 4.4.5 yet. Look at the staged copy before it goes live.'), text(one('detail')))
+      await shoot('desk-elementor-untested', '[data-test=desk]')
+      click(one('apply'))
+      await settle()
+      check('and again once it is live', text(one('act-done')).startsWith('Applied.') && text(one('act-done')).includes('Look at the live page now.'), text(one('act-done')))
+    }
+  },
+  // The page is open on a tested release, the site takes an untested one, the person clicks Apply.
+  'desk-elementor-late': {
+    before: step => step('elementor', { on: '4.4.4' }),
+    run: async ({ check, made, step }) => {
+      const state = async () => (await step('item', { id: made.desk_item })).state
+      check('no note on a tested release', !text(one('detail')).includes('not been tested'), text(one('detail')))
+      await step('elementor-update', { to: '4.4.5' })
+      click(one('apply'))
+      await settle()
+      check('the click is refused and says why', (await state()) === 'waiting' && text(one('act-refused')).includes('not been tested with Elementor 4.4.5 yet') && text(one('act-refused')).includes('Nothing was sent'), text(one('pubbox')))
+      check('Apply waits for a look', one('apply').props.disabled === true && Boolean(one('item-changed')), text(one('pubbox')))
+      await shoot('desk-elementor-late', '[data-test=desk]')
+      click(one('seen-new'))
+      await settle()
+      click(one('apply'))
+      await settle()
+      check('then it applies', (await state()) === 'applied' && text(one('act-done')).includes('Look at the live page now.'), text(one('pubbox')))
     }
   },
   'desk-back': {

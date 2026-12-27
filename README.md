@@ -309,10 +309,21 @@ read-only. The WPBrücke page shows such a builder on a site as **Divi · no pac
 **The Elementor pack.** It changes texts, links and images of existing heading, text editor, button,
 image, icon list and call-to-action widgets, through a staged copy. It never adds, removes or moves
 an element and never creates an Elementor page. Every other widget and every V4 atomic element
-(Elementor 4's new elements) stays read-only. It is tested on Elementor 4.4.2 to 4.4.4. On another
-Elementor release every Elementor page body stays read-only, and Hermes names the tested range; a later
-WPBrücke release widens it once a test run on the new Elementor is green. Call-to-action is an
-Elementor Pro widget, and no test covers its edits yet: look at the staged copy before it goes live.
+(Elementor 4's new elements) stays read-only. Call-to-action is an Elementor Pro widget, and no test
+covers its edits yet: look at the staged copy before it goes live.
+
+Which Elementor releases it edits on:
+
+| Elementor on the site | What Hermes does |
+| --- | --- |
+| 4.4.2 to 4.4.4 | Edits. These releases are tested |
+| A newer 4.4 patch release, such as 4.4.5 | Edits, and says that WPBrücke has not been tested with it yet, in the chat and in the item's notes on the review desk. Look at the staged copy before it goes live. The review screen in WordPress does not show this note |
+| Any other: 4.5 and later, 4.4.1 and earlier, a beta or a release candidate | Keeps the body of every Elementor page read-only and names the tested releases |
+
+If the site takes an untested patch release after a copy was staged, Hermes' first apply is refused and
+nothing goes live, so you can look at the copy first; a click on the desk waits until the page shows the note.
+
+A later WPBrücke release adds a new Elementor release to the tested ones once a test run on it is green.
 
 To use it, the site needs Elementor and the connector 0.4.0 or newer. Switch the pack on with
 `packs: {elementor: true}` in the site file, or by asking Hermes (you get a card). Then:

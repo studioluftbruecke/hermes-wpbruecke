@@ -23,8 +23,11 @@ from . import features as features_mod
 from . import groups as groups_mod
 from . import health as health_mod
 from . import migration as migration_mod
+from . import packs as packs_mod
 from .client import WPError
-from .desk import OPEN, Desk, DeskError, version
+from .desk import OPEN, STAGED, Desk, DeskError, same_text, shown_release, version
+from .packs.elementor import pack as el_pack
+from .packs.elementor.model import PackRefused
 from .runtime import NotFound, Runtime
 from .sites import DuplicateHost, SiteError, host_of, normalise_url
 from .store import Busy, StoreError, now_iso
@@ -299,9 +302,25 @@ def _read_back(rt: Runtime, item: dict) -> dict:
     if item.get("state") not in OPEN:
         return item
     try:
-        return Desk(rt.store).read_back(rt.client(rt.site(item["site"])), item)
+        site = rt.site(item["site"])
+        desk, client = Desk(rt.store), rt.client(site)
+        item = desk.read_back(client, item)
+        return _elementor_release(desk, client, site, item)
     except (WPError, NotFound, DeskError, StoreError):
         return item
+
+
+def _elementor_release(desk: Desk, client: Any, site: dict, item: dict) -> dict:
+    """The site may have taken another Elementor release after the copy was staged: say so before the Apply click, or
+    take the note off once the release is a tested one."""
+    noted = any(n.get("elementor") for n in item["notes"])
+    if item["state"] not in OPEN or not (noted or item["kind"] in STAGED) or not packs_mod.is_on(site, "elementor"):
+        return item
+    try:
+        doc = el_pack.read(client, int(item["wp_id"]))
+    except PackRefused:  # another builder's page, no connector, or no answer: then the click itself reads the release
+        return item
+    return el_pack.note_on_desk(desk, item, doc.version)
 
 
 def desk_item(rt: Runtime, item_id: str) -> "tuple[int, dict]":
@@ -352,7 +371,7 @@ def _unseen(rt: Runtime, item: dict, body: Optional[dict]) -> "Optional[tuple[in
     if item.get("state") not in OPEN:
         return refuse(409, "closed", "This draft is no longer in WordPress. Nothing was sent."
                       if item.get("live_status") == "gone" else f"This item is already {item.get('state')}. Nothing was sent.")
-    if shown != version(item):
+    if not same_text(shown, item):
         return refuse(409, "changed", "The draft changed after this page read it. Nothing was sent. Look at the new "
                       "version, then click again.")
     return None
@@ -439,6 +458,7 @@ def desk_act(rt: Runtime, item_id: str, action: str, body: Optional[dict] = None
             return 409, logged({"ok": False, "error": "on_review", "message": ELSEWHERE + " Nothing was sent.", "sent": False,
                                 "review_link": link.get("url")}, "refused")
         p = draft_mod.plan(rt, args)  # that read may have found the draft as a page instead of a post, or back
+        p.shown = shown_release(str((body or {}).get("version") or ""))
         result = draft_mod.execute(rt, p, created_by="person", trace=trace)
     except draft_mod.Refused as r:
         out = logged(r.to_dict(), "refused")

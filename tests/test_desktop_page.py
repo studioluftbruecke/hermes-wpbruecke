@@ -30,13 +30,13 @@ CASES = [
     "plugin-settings-empty/with", "plugin-settings-sites/with", "plugin-settings-offline/with",
     "desk-states/with", "desk-home/with", "desk-poll/with", "desk-changed/with", "build-poll/with",
     "desk-older/with", "desk-discard/with", "draft-card/with", "remove-refused/with", "remove-retry/with",
-    "remove-by-hand/with", "build-switch/with", "desk-review/with", "desk-partial/with", "desk-notes/with",
+    "remove-by-hand/with", "build-switch/with", "desk-review/with", "desk-partial/with", "desk-notes/with", "desk-elementor/with", "desk-elementor-late/with",
     "desk-back/with", "desk-profile/with", "desk-unknown/with", "desk-outage/with", "desk-blip/with",
     "desk-elsewhere/with", "desk-past-date/with",
 ]
 SHOTS = {"connector-button.webp", "connector-cli.webp", "card-broken-elementor.webp", "activity-closed.webp",
          "activity-open.webp", "desk-asked-to-publish.webp", "desk-changed.webp", "desk-discard.webp",
-         "desk-not-confirmed.webp", "remove-revoke-failed.webp"}
+         "desk-not-confirmed.webp", "desk-elementor-untested.webp", "desk-elementor-late.webp", "remove-revoke-failed.webp"}
 
 
 def node_or_skip() -> str:

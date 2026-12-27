@@ -7,8 +7,10 @@ live page changed since staging (``live_changed``), the drafter on a page (``dra
 reader on every POST route, and an Editor without ``unfiltered_html`` (``kses_would_strip``).
 
 R26: with ``ELEMENTOR=<release>`` or ``ELEMENTOR=latest`` the harness boots that Elementor instead of
-its pin. A release outside ``ELEMENTOR_TESTED`` is then treated as tested for this run only, so a green
-run is the evidence that widens the range. Skipped unless ``WPB_HARNESS=1`` (``harness_support.py``).
+its pin. A newer patch release of the tested series runs as it does for users, with the note that it is not
+tested yet. Any other release outside ``ELEMENTOR_TESTED`` is treated as tested for this run only. A green run
+is the evidence that widens the range. ``WPB_ELEMENTOR_TESTED=4.4.2-4.4.3`` sets the range for one run, to
+prove the note on a release that is out already. Skipped unless ``WPB_HARNESS=1`` (``harness_support.py``).
 """
 from __future__ import annotations
 
@@ -40,11 +42,13 @@ def harness(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def elementor(harness):
-    """The booted Elementor release; on an R26 run (ELEMENTOR set) it counts as tested for this run."""
+    """The booted Elementor release; on an R26 run (ELEMENTOR set) one the pack refuses counts as tested."""
     version = harness.plugins["elementor"]
     saved = widgets.ELEMENTOR_TESTED
-    if widgets.untested_reason(version) and os.environ.get("ELEMENTOR"):
-        lo, hi = sorted((saved[0], saved[1], version), key=widgets.version_tuple)[::2]
+    if os.environ.get("WPB_ELEMENTOR_TESTED"):
+        widgets.ELEMENTOR_TESTED = tuple(os.environ["WPB_ELEMENTOR_TESTED"].split("-"))
+    if widgets.untested_reason(version) and widgets.release(version) and os.environ.get("ELEMENTOR"):
+        lo, hi = sorted((*widgets.ELEMENTOR_TESTED, version), key=widgets.release)[::2]
         widgets.ELEMENTOR_TESTED = (lo, hi)
     yield version
     widgets.ELEMENTOR_TESTED = saved
@@ -69,12 +73,18 @@ def state(admin, post_id) -> dict:
     return hs.rest(*admin, "GET", f"/wpb-ae2/v1/state/{post_id}")[1] or {}
 
 
-def test_booted_elementor_is_inside_the_tested_range(harness, elementor):
+def test_the_pack_edits_on_the_booted_elementor(harness, elementor):
     pinned = os.environ.get("ELEMENTOR")
     print(f"Elementor {elementor} booted ({'override ' + pinned if pinned else 'pinned'}); "
           f"ELEMENTOR_TESTED {widgets.ELEMENTOR_TESTED}")
     assert widgets.untested_reason(elementor) is None
     assert harness.plugins["wpbruecke-connector"] == cz.CONNECTOR_VERSION
+
+
+def names_release(notes, version) -> bool:
+    """The note is there exactly when the booted release is a patch no test ran on yet."""
+    said = [n for n in notes or [] if f"not been tested with Elementor {version} yet" in n]
+    return len(said) == (1 if widgets.patch_note(version) else 0)
 
 
 def test_pack_is_on_and_the_connector_is_new_enough(editor):
@@ -89,10 +99,11 @@ def test_content_get_answers_the_tree_with_editable_marks(editor, pages):
     assert got["builder"]["pack"] == "elementor"
     heading = hs.find(got["elementor"]["elements"], HEADING)
     assert "title" in heading["editable"]
+    assert names_release([got["elementor"].get("note") or ""], got["elementor"]["version"])
     assert got["elementor"]["elements"][0].get("read_only")   # the container itself is layout
 
 
-def test_stage_preview_proof_and_agent_apply(editor, admin, pages):
+def test_stage_preview_proof_and_agent_apply(editor, admin, pages, elementor):
     new_heading, new_text = f"Harness heading {STAMP}", f"Harness text {STAMP}"
     staged = editor.draft(action="stage", type="page", id=pages["v3"], note="harness", elementor_edits=[
         {"element_id": HEADING, "set": {"title": new_heading}},
@@ -100,7 +111,10 @@ def test_stage_preview_proof_and_agent_apply(editor, admin, pages):
     assert staged.get("ok"), staged
     assert staged["live_unchanged"] is True
     assert staged["elementor"]["read_back"]
+    assert names_release(staged.get("notes"), elementor), staged.get("notes")
     copy = staged["wp_id"]
+    status, desk = mod("api").desk_item(editor.rt(), staged["desk_item"])
+    assert status == 200 and names_release([n["text"] for n in desk["item"]["notes"]], elementor), desk["item"]["notes"]
 
     status, preview = hs.preview_html("hermes_editor", editor.secret("WPBRUECKE_KEY1"), copy)
     assert status == 200
@@ -116,6 +130,7 @@ def test_stage_preview_proof_and_agent_apply(editor, admin, pages):
 
     applied = editor.draft(action="apply", item=staged["desk_item"])
     assert applied.get("confirmed"), applied
+    assert names_release(applied.get("notes"), elementor), applied.get("notes")
     status, _, live = hs.anon(hs.live_path(admin, pages["v3"]))
     assert status == 200
     assert new_heading in live and new_text in live, "the live page shows the edit with no cache clear"

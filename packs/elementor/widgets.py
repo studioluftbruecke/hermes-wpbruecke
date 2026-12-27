@@ -5,8 +5,10 @@ is_external, nofollow) and images (id, url, alt). ``*`` stands for one repeater 
 ``_id``. The connector holds the same table (``includes/elementor.php`` ``wpbruecke_elementor_editable``)
 and refuses any other path itself; a test keeps the two equal.
 
-Every other widget, every layout element and every V4 atomic element is read-only. Outside
-``ELEMENTOR_TESTED`` the whole pack is read-only (R26) and names the range.
+Every other widget, every layout element and every V4 atomic element is read-only. On a release in
+``ELEMENTOR_TESTED`` the pack edits. On a newer patch release of that series it edits too, and every answer
+says that this release is not tested yet. On any other release the whole pack is read-only (R26) and names
+the range.
 """
 from __future__ import annotations
 
@@ -40,8 +42,10 @@ SCOPE = ("The Elementor pack changes texts, links and images of existing heading
 _URL_OK = re.compile(r"^(?:https?://|mailto:|tel:|/|#|\?)", re.I)
 
 
-def version_tuple(v: Any) -> tuple:
-    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:3])
+def release(v: Any) -> tuple:
+    """A release number as integers; () for a beta, a release candidate or anything else that is not one."""
+    text = str(v or "").strip()
+    return tuple(int(x) for x in text.split(".")) if re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){1,3}", text) else ()
 
 
 def tested_range() -> str:
@@ -49,15 +53,34 @@ def tested_range() -> str:
     return lo if lo == hi else f"{lo} to {hi}"
 
 
+def _tested(have: tuple) -> bool:
+    lo, hi = (release(v) for v in ELEMENTOR_TESTED)
+    return len(have) == 3 and lo <= have <= hi
+
+
+def _untested_patch(have: tuple) -> bool:
+    """A patch release (4.4.5, 4.4.4.1) of the tested series that no test ran on."""
+    lo, hi = (release(v) for v in ELEMENTOR_TESTED)
+    return len(have) > 2 and have > lo and have[:2] <= hi[:2] and not _tested(have)
+
+
 def untested_reason(version: Any) -> Optional[str]:
-    """None inside ELEMENTOR_TESTED; else the sentence that names the range (R26)."""
-    have = version_tuple(version)
-    lo, hi = (version_tuple(v) for v in ELEMENTOR_TESTED)
-    if have and lo <= have[:len(lo)] <= hi:
+    """Why Elementor pages are read-only on this release (R26); None where the pack edits."""
+    have = release(version)
+    if _tested(have) or _untested_patch(have):
         return None
     seen = str(version or "an unknown release")
-    return (f"this site runs Elementor {seen}, and the Elementor pack is tested on Elementor {tested_range()} "
-            f"only, so Elementor pages are read-only here until a WPBrücke release widens the range")
+    series = ".".join(str(n) for n in release(ELEMENTOR_TESTED[1])[:2])
+    return (f"this site runs Elementor {seen}, and the Elementor pack edits only on Elementor {tested_range()}, which it is "
+            f"tested on, and on newer {series} patch releases, so Elementor pages are read-only here until a WPBrücke "
+            "release widens the range")
+
+
+def patch_note(version: Any, look: str = "Look at the staged copy before it goes live.") -> Optional[str]:
+    """What to say where the pack edits on a release no test ran on; ``look``: what the person does about it."""
+    if not _untested_patch(release(version)):
+        return None
+    return f"WPBrücke has not been tested with Elementor {str(version).strip()} yet. {look}"
 
 
 def is_atomic(element: dict) -> bool:

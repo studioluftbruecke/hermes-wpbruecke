@@ -1300,7 +1300,7 @@ function DeskDetail({ itemId, siteRow, go, held }) {
       open ? el('div', { className: 'wpb-stack', style: { gap: 10 }, role: 'status', 'aria-atomic': 'false' },
         pubWhy ? el('span', { className: 'wpb-xs wpb-muted', 'data-test': 'pub-why' }, pubWhy) : null,
         changed ? el('div', { className: 'wpb-notice', 'data-test': 'item-changed' },
-          el('span', {}, 'The draft changed after you opened it here. Look at the new version in WordPress or run the proof again.'),
+          el('span', {}, 'The draft or its notes changed after you opened it here. Read the notes above, and look at the draft in WordPress or run the proof again.'),
           el('div', { className: 'wpb-actions' },
             el(Btn, { onClick: () => { focusAfter(primaryBtn); setSeen(version); setActResult(null); setProblem(null) }, test: 'seen-new' }, 'I have seen the new version'),
             el(Btn, { onClick: () => openExternal(edit), disabled: !edit, ext: true }, 'Open in WordPress'))) : null) : null,

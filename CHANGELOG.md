@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4
+
+Update both halves: the plugin where Hermes runs and the one Hermes Desktop loads. The WordPress connector stays at 0.7.1.
+
+- **Elementor pages stay editable after a small Elementor update.** On a newer 4.4 patch release, such as 4.4.5, Hermes keeps editing texts, links and images. It says that WPBrücke has not been tested with that release yet: when it reads the page, when it stages a copy and when it applies one. The review desk shows the same in the item's notes, above the Apply button, also when the site took the update after the copy was staged. Look at the staged copy before it goes live. If the site takes such an update after a copy was staged, Hermes' first apply is refused and nothing goes live, so you can look at the copy first. The review screen in WordPress does not show this note. Before, every Elementor update made these pages read-only until the next WPBrücke release.
+- **A bigger step stays read-only.** On Elementor 4.5 and later, on 4.4.1 and earlier, and on a beta or a release candidate, Hermes does not change the texts, links and images of Elementor pages. Titles, excerpts and SEO fields still work. A beta of a tested release, such as 4.4.4-beta1, counted as tested before. It is read-only now.
+
 ## 0.7.3
 
 The WordPress connector stays at 0.7.1, and the Desktop half did not change.

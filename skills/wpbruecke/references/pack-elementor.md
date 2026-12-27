@@ -12,9 +12,15 @@ it is. Say that sentence when a request falls outside it; the person makes such 
   `packs: {elementor: true}`. Switching it on is the person's decision (a card).
 - With the pack off, an Elementor page keeps its body (`builder_page`); title, excerpt, SEO fields and the
   featured image still work.
-- The pack is tested on the Elementor releases its refusal names (`elementor_untested`). Outside
-  that range every Elementor page is read-only for its body; say so and name
-  the range. Title, excerpt and SEO fields still work.
+- `wp_content get` answers `elementor.version` and `elementor.tested`, the releases the pack is tested on.
+  On a newer patch release of the same series (4.4.5 after 4.4.4) edits work, and `elementor.note` and the
+  `notes` of `stage`, `update` and `apply` say that WPBrücke has not been tested with it yet. Repeat that
+  note to the person, run `wp_proof`, and let them look at the staged copy before you apply it: at the
+  publish level no card asks them. When the site took such a release after the copy was staged, `apply` is
+  refused once per release (`elementor_new_release`) and nothing goes live: tell the person, and apply again
+  only after they looked at the staged copy. After an apply, ask them to look at the live page.
+- On any other release (a bigger step such as 4.5, an older one, a beta) every Elementor page is read-only
+  for its body (`elementor_untested`); say so and name the range. Title, excerpt and SEO fields still work.
 
 ## Change a page
 
@@ -51,7 +57,8 @@ it is. Say that sentence when a request falls outside it; the person makes such 
 | `elementor_dynamic` | the setting comes from a dynamic tag (`dynamic` in the tree) | the person changes it in Elementor |
 | `elementor_unknown_dynamic` | the page has a dynamic tag the site's Elementor cannot resolve (its plugin, e.g. Elementor Pro, is off); Elementor's save would delete it | the page is read-only here; the person edits it in Elementor with that plugin active |
 | `elementor_alt` | `*.alt` sent for a media library image | the alt text lives on the media item; or give an outside image by `*.url` with its alt |
-| `elementor_untested` | Elementor's release is outside the tested range | the body is read-only; title and SEO still work |
+| `elementor_untested` | Elementor's release is neither tested nor a newer patch release of the tested series | the body is read-only; title and SEO still work |
+| `elementor_new_release` | the site took an Elementor release WPBrücke is not tested with after the copy was staged; nothing went live | give the person the note, let them look at the staged copy, then apply again: it goes through |
 | `elementor_scope` | `content` was sent for an Elementor page | send `elementor_edits` instead |
 | `elementor_readback` | the saved copy does not read back as sent | nothing live changed; tell the person to look at the draft in Elementor |
 | `elementor_error` | Elementor itself failed while saving or copying the page (a PHP error inside it); nothing was written | tell the person to open the page in Elementor; never retry the same edit |

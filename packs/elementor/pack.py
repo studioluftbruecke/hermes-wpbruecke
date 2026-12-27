@@ -66,6 +66,13 @@ def untested(doc: M.ElementorDoc) -> Optional[str]:
     return W.untested_reason(doc.version)
 
 
+def note_on_desk(desk, item: dict, version: str, told: bool = False) -> dict:
+    """The person reads the item's notes above the desk's buttons: name an untested release there once, and take the
+    note off on a tested one. ``told``: Hermes gets the note in the same answer."""
+    look = () if item.get("source_id") else ("Look at the draft before it goes live.",)
+    return desk.name_release(item["id"], str(version).strip(), W.patch_note(version, *look), told)
+
+
 def refuse_drafter_page(facts: dict, ptype: str) -> None:
     """D39: the drafter role holds no edit_pages, so it never edits an Elementor page."""
     roles = ((facts or {}).get("user") or {}).get("roles") or []
@@ -168,7 +175,9 @@ def view(doc: M.ElementorDoc, locked: Optional[str]) -> dict:
             out["elements"] = [one(k) for k in kids if isinstance(k, dict)]
         return out
 
-    return {"version": doc.version, "tested": W.tested_range(), "hash": doc.hash, "template": doc.template,
+    note = W.patch_note(doc.version) if locked is None else None
+    return {"version": doc.version, "tested": W.tested_range(), **({"note": note} if note else {}),
+            "hash": doc.hash, "template": doc.template,
             "editable": locked is None, "read_only": locked, "scope": W.SCOPE,
             "elements": [one(el) for el in doc.elements if isinstance(el, dict)]}
 

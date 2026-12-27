@@ -11,6 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from elementor_fakes import ElementorSite
 from wpb_fakes import CONNECTOR_NAMESPACES, ROLE_CAPS, FakeWP, Settings, create_paired, mod, secrets
 
 
@@ -27,12 +28,12 @@ class ClockWP(FakeWP):
         return self.j(answer[0], post)
 
 
-def make_site(folder):
+def make_site(folder, fake=None, **fields):
     """A connected site at the Publish level: (FakeWP, Runtime)."""
-    fake = ClockWP(user="hermes", caps=ROLE_CAPS["editor"], roles=["editor"])
+    fake = fake or ClockWP(user="hermes", caps=ROLE_CAPS["editor"], roles=["editor"])
     rt = mod("runtime").Runtime(Settings(), secrets(WPBRUECKE_KEY1="pw pw pw"), folder, transport=fake,
                                 wporg_fetch=lambda u: {"version": "1"})
-    create_paired(rt, {"id": "s", "url": "https://test.example", "login": "hermes", "key_slot": 1})
+    create_paired(rt, {"id": "s", "url": "https://test.example", "login": "hermes", "key_slot": 1, **fields})
     return fake, rt
 
 
@@ -103,6 +104,14 @@ class DeskServer:
             live = self.fake.add_post(title="Live page")
             copy = self.fake.add_post(status="draft", title="Live page", content="new", meta={"_wpbruecke_source": live["id"]})
             return do(self.rt, action="update", id=copy["id"], title="Live page, new")
+        if name == "elementor-update":  # the site takes another release while the page is open
+            self.fake.version = body["to"]
+            return {}
+        if name == "elementor":  # a copy staged on the Elementor release in ``on``
+            self.fake, self.rt = make_site(tempfile.mkdtemp(dir=self.folder), ElementorSite(version=body["on"]),
+                                           packs={"elementor": True})
+            return do(self.rt, action="stage", type="page", id=self.fake.elementor_page()["id"], elementor_edits=[
+                {"element_id": "e4f5a6b", "set": {"title": "New heading"}}])
         if name == "lost":
             self.lost = body["lost"]
             return {}

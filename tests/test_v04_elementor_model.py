@@ -130,7 +130,8 @@ def test_a_saved_tree_with_an_element_removed_fails_the_read_back():
 
 # --- the tested range (R26) -------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("version", ["4.4.1", "4.4.5", "4.5.0", "3.32.2", "", "4.4"])
+@pytest.mark.parametrize("version", ["4.4.1", "4.3.9", "4.5.0", "5.0", "14.4.5", "3.32.2", "4.4", "", "unknown", "4.4.x",
+                                     "4.5.0-beta1", "4.4.5-beta1", "4.4.5-rc1", "4.4.4-beta1", "4.4.4-dev"])
 def test_a_version_outside_the_range_is_read_only_and_names_the_range(version):
     W, P = mod("packs.elementor.widgets"), mod("packs.elementor.pack")
     lo, hi = W.ELEMENTOR_TESTED
@@ -145,8 +146,40 @@ def test_a_version_outside_the_range_is_read_only_and_names_the_range(version):
 
 
 @pytest.mark.parametrize("version", ["4.4.2", "4.4.3", "4.4.4"])
-def test_the_tested_releases_are_open(version):
-    assert mod("packs.elementor.widgets").untested_reason(version) is None
+def test_the_tested_releases_are_open_without_a_note(version):
+    P = mod("packs.elementor.pack")
+    d = doc(version=version)
+    P.check(d, edits(("e4f5a6b", {"title": "x"})))
+    view = P.view(d, P.lock_reason(d, True))
+    assert view["editable"] is True and "note" not in view
+
+
+@pytest.mark.parametrize("version", ["4.4.5", "4.4.10", "4.4.4.1", "4.4.3.1"])
+def test_a_newer_patch_release_of_the_tested_series_is_open_with_a_note(version):
+    P = mod("packs.elementor.pack")
+    d = doc(version=version)
+    P.check(d, edits(("e4f5a6b", {"title": "x"})))
+    view = P.view(d, P.lock_reason(d, True))
+    assert view["editable"] is True and view["elements"][0]["elements"][0]["editable"]
+    assert f"not been tested with Elementor {version} yet" in view["note"] and "staged copy" in view["note"]
+
+
+def test_versions_compare_as_numbers(monkeypatch):
+    W, P = mod("packs.elementor.widgets"), mod("packs.elementor.pack")
+
+    def note(version):
+        d = doc(version=version)
+        return P.view(d, P.lock_reason(d, True)).get("note")
+    monkeypatch.setattr(W, "ELEMENTOR_TESTED", ("4.4.2", "4.4.9"))
+    assert note("4.4.9") is None and "4.4.10" in note("4.4.10")
+    monkeypatch.setattr(W, "ELEMENTOR_TESTED", ("4.4.2", "4.4.10"))
+    assert note("4.4.9") is None and note("4.4.10") is None and "4.4.11" in note("4.4.11")
+
+
+def test_a_page_locked_for_another_reason_carries_no_release_note():
+    P = mod("packs.elementor.pack")
+    d = doc(version="4.4.5")
+    assert "note" not in P.view(d, P.lock_reason(d, False))
 
 
 # --- links, images, values --------------------------------------------------------------------------------
